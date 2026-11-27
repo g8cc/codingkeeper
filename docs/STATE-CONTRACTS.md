@@ -4,7 +4,7 @@
 
 ## 写入原则
 
-运行状态使用同目录临时文件加原子替换，避免读到半个 JSON 或半份队列。并发更新持有对应锁；原子替换本身不能防止两个写者互相覆盖。锁文件与所有权元数据用途不同，不能只见 `loop.pid` 就杀进程或删锁。Shell 保持 Bash 3.2 兼容。
+运行状态使用同目录临时文件加原子替换，避免读到半个 JSON 或半份队列。并发更新持有对应锁；原子替换本身不能防止两个写者互相覆盖。验收、人工暂停/复燃、TUI/headless 自动停炉及自动复燃都通过 `acceptance.lock` 排序；不要用裸 `touch`/`rm` 修改 `loop.halt`。锁文件与所有权元数据用途不同，不能只见 `loop.pid` 就杀进程或删锁。Shell 保持 Bash 3.2 兼容。
 
 手工操作前确认真实项目路径、runner/worker 是否仍在运行、当前未提交内容及备份位置。读者包括 CLI、watchdog、桌面面板和其他会话；只改一个存储层不代表用户界面已同步。
 
@@ -17,12 +17,12 @@
 | `runner.lock`、`runner.owner`、`loop.pid` | 共享 runner 锁 / runner 与观察端 | 核实 PID 身份、owner token 与锁占用；不要凭陈旧 PID 终止别的进程 |
 | `status.json` | `ck-common.sh` / CLI、桌面、watchdog | 是观察快照，结合心跳、owner 与真实进程核对；不能单独证明任务验收 |
 | `provider-<pane>.json`、`provider-supervisor-<pane>.json` | watcher / TUI supervisor | 原子事件绑定本次启动代际与 pane/owner/项目，只保存身份与配置指纹，不保存密钥或错误原文；旧代际不触发恢复，不能凭这些文件终止任意进程 |
-| `loop.halt` | 人工或失败停炉 / runner、watchdog | 人工 halt 优先于自动复燃；先解释原因，再解除并按通道需要重启 |
+| `loop.halt` | `ck pause` / `ck resume`、runner、watchdog | 写入、条件复燃与验收共用 `acceptance.lock`；人工暂停优先于自动复燃，先解释原因，再解除并按通道需要重启 |
 | `quota-until` | headless 配额处理 / runner、watchdog | 持久化等待，不因服务重启清空；坏值须排障，不能视作已恢复额度 |
 | `zcode-session-id`、`zcode-session-id.retry` | ZCode 适配器 / 下一轮 | 主 ID 优先，失败保留可续接 ID；归属无法核验时停止，确需重建先同时备份两份 |
 | `dsh-session-id` | dsh 适配器 / 下一轮 | 保存本次结构化 session 事件的 ID；失败保留，不静默切新上下文 |
 | `active-leaf.json` | leaf 生命周期 / 验收与证据保留 | 活动候选需要保留，不能当作过期缓存删除 |
-| `acceptance.pending.json` | `ck-leaf.py` / 启动恢复 | 幂等补齐 queue/journal/receipt；与外部队列编辑冲突时停止人工核对 |
+| `acceptance.pending.json` | `ck-leaf.py` / 启动恢复 | 校验叶子 ID、证据目录、manifest 指纹、任务绑定和精确队列跃迁后幂等补齐 queue/journal/receipt；证据叶子符号链接和外部队列冲突均拒绝并保留现场。pending、leaf 与 evidence 仍位于项目工作区；这些一致性校验不构成同一 OS 用户下的隔离或授权边界。 |
 | `journal` | 验收事务 / status、morning、quality-trend | receipt 关联的验收记录；验收读写仅接受普通文件，拒绝符号链接和 FIFO；旧格式记录不能追溯成新式完整快照 |
 | `evidence/<id>/`、`evidence/.blobs/` | leaf 快照与验证 / reviewer、维护者 | 每份证据含 `blobs/` 引用，共享内容在 `.blobs/`；保留基线、候选、输出与 accepted receipt，按源码权限保护 |
 | `burn-cursor.json`、`fuel-packs.json`、`prompts/` | 燃料管理 / runner | 配置与轮转持久化；目录变化触发重扫，不能将等待燃料误当作正在调用模型 |

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch, Mock
 from zoneinfo import ZoneInfo
@@ -17,6 +18,15 @@ spec.loader.exec_module(night)
 
 
 class NightTests(unittest.TestCase):
+    def test_enabled_takeover_defaults_match_help_window(self):
+        with patch.dict(os.environ, {'CODEXC_NIGHT_IDLE': '600'}, clear=False), \
+             patch.object(sys, 'argv', ['ck-night-loop.py', '%1', str(os.getpid()), 'codex']), \
+             patch.object(night, 'run') as run:
+            os.environ.pop('CODEXC_NIGHT_WINDOW', None)
+            os.environ.pop('CODEXC_NIGHT_TZ', None)
+            night.main()
+        run.assert_called_once_with('%1', os.getpid(), 'codex', 600, '23:00-09:00', 'Asia/Singapore')
+
     def test_ten_minutes_after_window_opens(self):
         clock = night.IdleClock(600)
         self.assertFalse(clock.ready(0, False, 'empty'))

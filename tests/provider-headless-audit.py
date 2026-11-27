@@ -27,7 +27,7 @@ class HeadlessProviderAudit(unittest.TestCase):
                     if not k.startswith(('CODEXC_', 'CODEX_', 'ZCODE_', 'DSH_', 'TMUX'))}
         self.env.update(HOME=str(self.home), CODEXC_ACTIVE_WINDOW='', CODEXC_LOOP_NOTIFY='0',
                         CODEXC_NOTIFY='0', CODEXC_REQUIRE_GATE='0', CODEXC_LOOP_IDLE='0',
-                        CODEXC_AUTO_RESUME='0', CODEXC_BANNER='0')
+                        CODEXC_AUTO_RESUME='0', CODEXC_BANNER='0', CK_PUBLIC_CLI=str(ROOT / 'ck'))
         self.a, self.b = 'a' * 64, 'b' * 64
         (self.world / 'provider').write_text(self.a)
 
@@ -178,6 +178,59 @@ headless_turn task .codingkeeper/out; printf 'rc=%s;retries=%s' "$?" "${auto_res
 ''')
         self.assertEqual(out, 'rc=0;retries=1')
         self.assertEqual((self.world / 'calls').read_text().strip(), '2')
+
+    def test_manual_pause_during_transient_backoff_is_not_auto_cleared(self):
+        out = self.shell(self.worker(change=False, failure='transient') + r'''
+CODEXC_AUTO_RESUME=1
+printf 1000 > clock
+date() { if [ "$1" = +%s ]; then cat clock; else command date "$@"; fi; }
+sleep() {
+    if [ -f .codingkeeper/status.json ] && grep -q backoff .codingkeeper/status.json && [ ! -f manual-pause-sent ]; then
+        touch manual-pause-sent
+        "$CK_PUBLIC_CLI" pause "operator took over"
+        printf 1601 > clock
+    fi
+    command sleep .03
+}
+headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
+''')
+        self.assertEqual(out, 'rc=125')
+        self.assertEqual((self.world / 'calls').read_text().strip(), '1')
+        self.assertEqual((self.state / 'loop.halt').read_text(), 'operator took over')
+
+    def test_manual_pause_between_transient_check_and_park_is_not_auto_cleared(self):
+        (self.state / 'queue.md').write_text('## ready\n- [ ] keep this task queued\n')
+        out = self.shell(self.worker(change=False, failure='transient') + r'''
+CODEXC_AUTO_RESUME=1
+CODEXC_PROVIDER_RECOVERY=0
+register_project() { :; }
+leaf_recover() { :; }
+require_gate_check() { :; }
+leaf_begin() { :; }
+printf 1000 > clock
+date() { if [ "$1" = +%s ]; then cat clock; else command date "$@"; fi; }
+grep() {
+    if [ "$1" = -q ] && [ "$2" = '^CK_ERROR_CLASS: transient' ] && [ ! -f pause-injected ]; then
+        touch pause-injected
+        "$CK_PUBLIC_CLI" pause "operator took over"
+    fi
+    command grep "$@"
+}
+sleep() {
+    if [ -f .codingkeeper/status.json ] && grep -q '"phase":"backoff"' .codingkeeper/status.json; then
+        printf 1601 > clock
+    fi
+    command sleep .03
+}
+run_runner
+printf 'finished'
+''', timeout=15)
+        self.assertIn('finished', out)
+        self.assertEqual((self.world / 'calls').read_text().strip(), '1',
+                         'a pause arriving before park must prevent transient auto-retry')
+        self.assertEqual((self.state / 'loop.halt').read_text(), 'operator took over',
+                         'the user halt must survive the automatic park path')
+        self.assertIn('- [ ] keep this task queued', (self.state / 'queue.md').read_text())
 
     def test_config_change_interrupts_transient_backoff_before_retry_deadline(self):
         out = self.shell(self.worker(change=False, failure='transient') + r'''

@@ -39,6 +39,7 @@ class WatchWindowAudit(unittest.TestCase):
         (self.lib / "ck-window.py").symlink_to(REPO / "ck-window.py")
         (self.lib / "ck-log.py").symlink_to(REPO / "ck-log.py")
         (self.lib / "ck-zcode-session.py").symlink_to(REPO / "ck-zcode-session.py")
+        (self.lib / "ck-leaf.py").symlink_to(REPO / "ck-leaf.py")
         self.projects = self.root / "Documents/work/code/AI/AIworkspace"
         (self.root / ".codingkeeper").mkdir()
         (self.root / ".codex").mkdir()
@@ -518,10 +519,64 @@ class WatchWindowAudit(unittest.TestCase):
         halt = self.projects / 'fingerprint/.codingkeeper/loop.halt'
         for reason in ('model quota exhausted', 'review rounds exhausted'):
             with self.subTest(reason=reason):
-                halt.write_text(reason + '\n')
+                original = (reason + '\n').encode()
+                halt.write_bytes(original)
                 self.shell('revive() { return 1; }; patrol_once\n')
                 self.assertTrue(halt.exists(), 'failed recovery must retain the reason')
-                self.assertEqual(halt.read_text(), reason + '\n')
+                self.assertEqual(halt.read_bytes(), original)
+
+    def test_park_recovery_waits_for_acceptance_lock_before_consuming_halt(self):
+        halt = self.projects / 'fingerprint/.codingkeeper/loop.halt'
+        lock_path = halt.parent / 'acceptance.lock'
+        halt.write_text('review rounds exhausted\n')
+        acquired = self.root / 'lock-acquired'
+        released = self.root / 'lock-released'
+        holder = subprocess.Popen([sys.executable, '-c',
+            'import fcntl, pathlib, sys, time; lock=open(sys.argv[1], "a+"); '
+            'fcntl.flock(lock, fcntl.LOCK_EX); pathlib.Path(sys.argv[2]).touch(); '
+            'time.sleep(2); fcntl.flock(lock, fcntl.LOCK_UN); pathlib.Path(sys.argv[3]).touch()',
+            str(lock_path), str(acquired), str(released)])
+        try:
+            deadline = time.monotonic() + 5
+            while not acquired.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(acquired.exists(), 'lock holder fixture did not acquire acceptance.lock')
+            result = self.shell('watch_window_open() { return 0; }\n'
+                'revive() { [ -e "$WATCH_ROOT/lock-released" ] || return 1; '
+                'printf "%s\\n" "$1" >> "$WATCH_ROOT/revived"; }\n'
+                'revive_parked "$CK_FURNACE"; printf "rc=%s\\n" "$?"\n')
+        finally:
+            holder.wait(timeout=5)
+        self.assertEqual(result.stdout, 'rc=0\n', 'revival must start only after the halt lock is released')
+        self.assertFalse(halt.exists(), 'eligible halt is removed after lock release')
+        self.assertEqual((self.root / 'revived').read_text().strip(), self.furnace)
+
+    def test_park_recovery_preserves_replaced_halt(self):
+        halt = self.projects / 'fingerprint/.codingkeeper/loop.halt'
+        halt.write_text('review rounds exhausted\n')
+        body = (
+            'watch_window_open() { return 0; }\n'
+            'token="$(cd "$CK_FURNACE" && python3 "$WATCH_DIR/ck-leaf.py" halt-signature)"\n'
+            'rm -f "$CK_FURNACE/.codingkeeper/loop.halt"\n'
+            'printf "operator pause\n" > "$CK_FURNACE/.codingkeeper/loop.halt"\n'
+            'revive() { printf "launched\n" >> "$WATCH_ROOT/launches"; }\n'
+            'revive_parked "$CK_FURNACE" "$token"; printf "rc=%s\n" "$?"\n')
+        result = self.shell(body)
+        self.assertEqual(result.stdout, 'rc=1\n', 'a stale observed token must not resume a replacement halt')
+        self.assertEqual(halt.read_text(), 'operator pause\n', 'replacement operator halt must remain intact')
+        self.assertFalse((self.root / 'launches').exists(), 'a changed halt must not launch a runner')
+
+    def test_failed_park_recovery_does_not_overwrite_a_new_halt(self):
+        halt = self.projects / 'fingerprint/.codingkeeper/loop.halt'
+        halt.write_text('review rounds exhausted\n')
+        body = (
+            'watch_window_open() { return 0; }\n'
+            'revive() { (cd "$CK_FURNACE" && python3 "$WATCH_DIR/ck-leaf.py" halt "operator pause"); return 1; }\n'
+            'revive_parked "$CK_FURNACE"; printf "rc=%s\n" "$?"\n')
+        result = self.shell(body)
+        self.assertEqual(result.stdout, 'rc=1\n', 'failed launch should remain a failed recovery')
+        self.assertEqual(halt.read_text(), 'operator pause',
+                         'the original halt restoration must not replace a newer operator pause')
 
     def test_quota_revive_does_not_consume_review_revive_budget(self):
         halt = self.projects / 'fingerprint/.codingkeeper/loop.halt'

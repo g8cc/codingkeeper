@@ -32,9 +32,11 @@
 #                          "dsh --profile headless --session-id night -"
 #   CODEXC_HEADLESS_TIMEOUT  per-turn hard timeout seconds (default 3600)
 #   CODEXC_TURN_RETRIES    consecutive failed turns before parking (default 3)
-#   CODEXC_LOOP_IDLE       burn mode (default ON, same prompt as codexc-loop;
-#                          "0" disables; other text replaces the prompt)
+#   CODEXC_LOOP_IDLE       burn mode (default OFF, same prompt as codexc-loop;
+#                          "1" enables; other text replaces the prompt)
 #   CODEXC_IDLE_PARK       no-op sweeps of the fuel catalog before parking (default 2)
+#   CODEXC_SOURCE_RECHECK  waiting-fuel source fingerprint interval (default 60;
+#                          0 checks every poll)
 #   CODEXC_GATE_TIMEOUT    gate.sh hard timeout seconds (default 900)
 #   CODEXC_REVIEW_TIMEOUT  review hard timeout seconds   (default 1800)
 #   CODEXC_REVIEW_CMD      override reviewer (must print BUGS: <n>)
@@ -83,8 +85,8 @@ CODEXC_PROVIDER_POLL="$(normalize_uint CODEXC_PROVIDER_POLL "${CODEXC_PROVIDER_P
 IDLE_PROMPT_DEFAULT='[codexc-headless] 持续改进: 审查当前代码的正确性/安全/性能/可靠/鲁棒/可维护/测试/依赖/可观测/文档, 发现问题修复并 commit, 无事可做以 TASK_RESULT: DONE (idle) 结尾'
 _idle_raw="${CODEXC_LOOP_IDLE-}"
 case "$_idle_raw" in
-    0|off|no|false) IDLE_PROMPT="" ;;
-    ""|1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT" ;;
+    ""|0|off|no|false) IDLE_PROMPT="" ;;
+    1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT" ;;
     *) IDLE_PROMPT="$(printf '%s' "$_idle_raw" | tr '\n' ' ')" ;;
 esac
 
@@ -586,26 +588,31 @@ PYQUOTA_READ
 }
 
 halt_signature() {
-    python3 - <<'PYHALT'
-import os
-try:
-    info = os.stat(".codingkeeper/loop.halt")
-    print(f"{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}", end="")
-except OSError:
-    print("missing", end="")
-PYHALT
+    python3 "$CK_COMMON_DIR/ck-leaf.py" halt-signature
 }
 
 park() {  # $1=通知文本 $2=日志原因 — 落停靠文件; mode 是 run_runner 的 local, 经 bash 动态作用域在此改写
+    local halt_result
     notify "$1"
     log "parked: $2"
     # park 观察记录走 parks.log: journal 保持"只含验收回执"的纯度
     printf '%s\n' "$(date '+%F %T') | (park) | $2" >> ".codingkeeper/parks.log" 2>/dev/null || true
     mode="halt"
     # halt 文件携带 park 原因: 看门狗据此判定审核类 park 是否有界自动复燃
-    python3 "$CK_COMMON_DIR/ck-leaf.py" halt "$2" || return 1
+    halt_result="$(python3 "$CK_COMMON_DIR/ck-leaf.py" halt-park "$2")" || return 1
+    case "$halt_result" in
+        created:*) park_halt_ts="${halt_result#created:}" ;;
+        existing:*)
+            # A manual halt may arrive after outcome classification but before
+            # this park. It remains authoritative and is never auto-resumed.
+            park_halt_ts="${halt_result#existing:}"
+            park_transient=0
+            headless_wait_status "$1" parked 0
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
     headless_wait_status "$1" parked 0
-    park_halt_ts="$(halt_signature)"
     # 瞬时类 park 标记 (供 run_runner 尾部决定是否自动复燃): 网关抖动/回合与审查超时
     # 属基础设施故障, 有界自愈; BLOCKED/gate 耗尽/审查不可解析/队列失配 = 真问题, 留给人
     case "$2" in
@@ -786,7 +793,7 @@ run_runner() {
                         headless_wait_status "燃料已扫描完，等待新任务、源码变化或定时复查" waiting_fuel 0
                         notify "工程燃料已扫描完，等待新任务、源码变化或定时复查"
                     else
-                    park "锅炉熄火: 连续 $idle_count 轮无事可做 — 加任务到 queue.md 或 rm .codingkeeper/loop.halt 复燃" "idle exhaustion"
+                    park "锅炉熄火: 连续 $idle_count 轮无事可做 — 加任务到 queue.md 或 ck resume 复燃" "idle exhaustion"
                     fi
                 fi
                 continue
@@ -974,14 +981,19 @@ run_runner() {
               log "halt re-touched during auto-resume wait — treating as manual stop, exiting"
               break
           fi
-          rm -f ".codingkeeper/loop.halt"
+          resume_result="$(python3 "$CK_COMMON_DIR/ck-leaf.py" resume-if-match "$park_halt_ts")"
+          resume_rc=$?
+          if [ "$resume_rc" != 0 ] || [ "$resume_result" != removed ]; then
+              log "halt changed before serialized auto-resume — treating as manual stop"
+              break
+          fi
           mode="idle"; park_transient=0; fail_streak=0
           log "auto-resumed (attempt $auto_resume/$CODEXC_AUTO_RESUME)"
           continue
       fi
       break
     done
-    banner_set "⛔ 已挂起: rm .codingkeeper/loop.halt 复燃"
+    banner_set "⛔ 已挂起: 执行 ck resume 复燃"
     log "halt file present, headless runner exiting"
 }
 
@@ -1173,7 +1185,7 @@ cmd_selftest_integration() {
     it_fake_review_sh "$root/review.sh" 0 0 0 0
     printf '# q\n## ready\n(空 — burn 直接投喂持续改进指令)\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
-    ( cd "$root/proj" && exec env CODEXC_HEADLESS_CMD="$root/worker" CODEXC_REVIEW_CMD="$root/review.sh" \
+    ( cd "$root/proj" && exec env CODEXC_HEADLESS_CMD="$root/worker" CODEXC_REVIEW_CMD="$root/review.sh" CODEXC_LOOP_IDLE=1 \
       "$SELF" run > "$root/driver.log" 2>&1 ) & driver_pid=$!
     it_wait "burn turn accepted" "$root/proj/.codingkeeper/journal" 'idle 持续改进' 40
     it_wait_file "parked after idle exhaustion" "$root/proj/.codingkeeper/loop.halt" 60

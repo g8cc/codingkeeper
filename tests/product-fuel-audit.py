@@ -99,6 +99,26 @@ class ProductFuelAudit(unittest.TestCase):
         self.env['CODEXC_FUEL_RECHECK'] = '0'
         self.assertEqual(self.cli('prompts', 'available').stdout.strip(), 'waiting')
 
+    def test_exhausted_fuel_does_not_rescan_source_on_every_poll(self):
+        self.cli('prompts', 'exhaust')
+        script = r'''import importlib.util
+from pathlib import Path
+import os
+os.environ['CODEXC_SOURCE_RECHECK'] = '60'
+spec = importlib.util.spec_from_file_location('prompts', Path(r"%s") / 'ck-prompts.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+calls = []
+original = module.source_revision
+module.source_revision = lambda: (calls.append(1) or original())
+for _ in range(4):
+    assert module.fuel_state() == 'waiting'
+print(len(calls))
+''' % ROOT
+        result = subprocess.run(['python3', '-c', script], cwd=self.world, env=self.env,
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), '0')
+
     def test_changed_repository_renews_exhausted_fuel_immediately(self):
         subprocess.run(['git', 'init', '-q'], cwd=self.world, check=True)
         (self.world / '.gitignore').write_text('.codingkeeper/\nhome/\n')
@@ -106,6 +126,21 @@ class ProductFuelAudit(unittest.TestCase):
         source.write_text('before')
         self.cli('prompts', 'exhaust')
         self.assertEqual(self.cli('prompts', 'available').stdout.strip(), 'waiting')
+        source.write_text('after with changed behavior')
+        self.env['CODEXC_SOURCE_RECHECK'] = '0'
+        self.assertEqual(self.cli('prompts', 'available').stdout.strip(), 'renewed')
+
+    def test_changed_repository_renews_after_source_rescan_interval(self):
+        subprocess.run(['git', 'init', '-q'], cwd=self.world, check=True)
+        (self.world / '.gitignore').write_text('.codingkeeper/\nhome/\n')
+        source = self.world / 'product.txt'
+        source.write_text('before')
+        self.env['CODEXC_SOURCE_RECHECK'] = '60'
+        self.cli('prompts', 'exhaust')
+        marker = self.state / 'burn-exhausted.json'
+        value = json.loads(marker.read_text())
+        value['source_checked_at'] = int(time.time()) - 61
+        marker.write_text(json.dumps(value))
         source.write_text('after with changed behavior')
         self.assertEqual(self.cli('prompts', 'available').stdout.strip(), 'renewed')
 

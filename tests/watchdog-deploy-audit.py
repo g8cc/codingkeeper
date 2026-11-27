@@ -11,6 +11,7 @@
 import os
 import plistlib
 import json
+import gzip
 import signal
 import shutil
 
@@ -159,6 +160,75 @@ class WatchdogDeployAudit(unittest.TestCase):
         src = (ROOT / 'burn-watch.sh').read_text()
         self.assertIn('$HOME/.codingkeeper/bin/burn-watch.sh', src)
         self.assertIn('cmp -s', src, '运行位自愈刷新缺失')
+
+    def test_watch_log_is_rotated_with_log_extension_archive(self):
+        source = (ROOT / 'burn-watch.sh').read_text()
+        start = source.index('rotate_log() {')
+        end = source.index('\n}', start) + 2
+        function = source[start:end]
+        log = self.world / 'codexc-watch.log'
+        log.write_text(('x' * 600 + '\n') * 2100)
+        result = subprocess.run(
+            ['/bin/bash', '-c', 'GREP=/usr/bin/grep\n' + function + '\nrotate_log "$1" 1000',
+             'rotate-test', str(log)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 1000,
+                         'watch log must retain only the configured recent lines')
+        archive = self.world / ('codexc-watch-' + time.strftime('%Y%m') + '.log.gz')
+        self.assertTrue(archive.is_file(), 'non-.txt runtime logs must receive a compressed archive')
+        with gzip.open(archive, 'rt') as compressed:
+            self.assertEqual(len(compressed.read().splitlines()), 1100)
+        self.assertIn('rotate_log "$LOG" 1000', source,
+                      'the unbounded quality-trend log must be rotated each patrol')
+
+    def test_watch_log_rotates_single_giant_line(self):
+        source = (ROOT / 'burn-watch.sh').read_text()
+        start = source.index('rotate_log() {')
+        end = source.index('\n}', start) + 2
+        function = source[start:end]
+        log = self.world / 'codexc-watch.log'
+        payload = b'x' * (2 * 1024 * 1024)
+        log.write_bytes(payload)
+        result = subprocess.run(
+            ['/bin/bash', '-c', 'GREP=/usr/bin/grep\n' + function + '\nrotate_log "$1" 1000',
+             'rotate-test', str(log)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.stat().st_size, 0,
+                         'a giant single-line log must not remain active after rotation')
+        archive = self.world / ('codexc-watch-' + time.strftime('%Y%m') + '.log.gz')
+        self.assertTrue(archive.is_file())
+        with gzip.open(archive, 'rb') as compressed:
+            self.assertEqual(compressed.read(), payload,
+                             'rotation must preserve the complete giant line in the archive')
+
+    def test_watch_log_archive_append_failure_preserves_source_and_archive(self):
+        source = (ROOT / 'burn-watch.sh').read_text()
+        start = source.index('rotate_log() {')
+        end = source.index('\n}', start) + 2
+        function = source[start:end]
+        log = self.world / 'codexc-watch.log'
+        payload = b'z' * (2 * 1024 * 1024)
+        log.write_bytes(payload)
+        archive = self.world / ('codexc-watch-' + time.strftime('%Y%m') + '.log.gz')
+        original_archive = gzip.compress(b'prior archive\n')
+        archive.write_bytes(original_archive)
+        fake_bin = self.world / 'fake-bin'
+        fake_bin.mkdir()
+        fake_gzip = fake_bin / 'gzip'
+        fake_gzip.write_text('#!/bin/sh\nprintf partial\nexit 1\n')
+        fake_gzip.chmod(0o755)
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ['PATH'])
+        result = subprocess.run(
+            ['/bin/bash', '-c', 'GREP=/usr/bin/grep\n' + function + '\nrotate_log "$1" 1000',
+             'rotate-test', str(log)], env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0, 'compression failure must fail rotation')
+        self.assertEqual(log.read_bytes(), payload, 'source log must remain intact on failure')
+        self.assertEqual(archive.read_bytes(), original_archive,
+                         'failed append must not corrupt the existing monthly archive')
+        temp_files = [path for path in self.world.iterdir()
+                      if any(marker in path.name for marker in ('.tmp.', '.rotate.', '.archive.'))]
+        self.assertEqual(temp_files, [],
+                         'failed rotation must remove its temporary archive files')
 
     def test_watch_dir_falls_back_to_repo_from_bin_copy(self):
         # 副本目录没有 ck-window.py: WATCH_DIR 必须回退仓库真源, 否则

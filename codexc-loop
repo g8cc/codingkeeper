@@ -19,8 +19,8 @@
 #   .codingkeeper/queue.md    task queue: ## ready / ## review-needed / ## done
 #   .codingkeeper/gate.sh     acceptance gate: exit 0 = pass (optional)
 #   .codingkeeper/journal     one line per accepted task
-#   .codingkeeper/loop.halt   touch to pause the loop, rm to resume (also set
-#                       automatically when the loop parks itself)
+#   .codingkeeper/loop.halt   created through ck-leaf.py so pause/acceptance
+#                       changes share acceptance.lock
 #
 # Worker contract: every feed asks codex to end its final message with
 #   TASK_RESULT: DONE            (or)
@@ -56,8 +56,8 @@
 #   CODEXC_LOOP_DRY       1 = log the first task it would feed, then exit
 #                         (never sends keys; default 0)
 #   CODEXC_REVIEW_TIMEOUT review hard timeout seconds   (default 1800)
-#   CODEXC_LOOP_IDLE      burn mode (default ON): when the queue runs dry,
-#                         feed a standing improve/harden prompt; "0" disables;
+#   CODEXC_LOOP_IDLE      burn mode (default OFF): when the queue runs dry,
+#                         feed a standing improve/harden prompt; set "1" to enable;
 #                         any other text replaces the built-in prompt
 #   CODEXC_IDLE_PARK      no-op sweeps of the fuel catalog before the boiler parks
 #                         itself and notifies (default 2)
@@ -99,16 +99,18 @@ CODEXC_REVIEW_PASS="$(normalize_uint CODEXC_REVIEW_PASS "${CODEXC_REVIEW_PASS:-2
 CODEXC_REVIEW_TIMEOUT="$(normalize_uint CODEXC_REVIEW_TIMEOUT "${CODEXC_REVIEW_TIMEOUT:-1800}" 1800 5 86400)"
 CODEXC_LOOP_STALL="$(normalize_uint CODEXC_LOOP_STALL "${CODEXC_LOOP_STALL:-300}" 300 5 86400)"
 CODEXC_TURN_TIMEOUT="$(normalize_uint CODEXC_TURN_TIMEOUT "${CODEXC_TURN_TIMEOUT:-3600}" 3600 5 86400)"
-# burn mode (default ON): when the queue runs dry, feed a standing
+# burn mode (default OFF): when the queue runs dry, feed a standing
 # "keep improving" prompt so the boiler keeps burning on the worker's own
 # plan plus a professional hardening checklist. "0/off" restores silent
 # waiting; any other value replaces the built-in prompt text.
+# CODEXC_SOURCE_RECHECK waiting-fuel source fingerprint interval (default 60;
+# 0 checks every poll; fuel directory and ready queue remain per-poll checks)
 
 IDLE_PROMPT_DEFAULT='[codexc-loop] 持续改进: 审查当前代码的正确性/安全/性能/可靠/鲁棒/可维护/测试/依赖/可观测/文档, 发现问题修复并 commit, 无事可做以 TASK_RESULT: DONE (idle) 结尾'
 _idle_raw="${CODEXC_LOOP_IDLE-}"
 case "$_idle_raw" in
-    0|off|no|false) IDLE_PROMPT=""; BURN_ENABLED=0 ;;
-    ""|1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT" ;;
+    ""|0|off|no|false) IDLE_PROMPT=""; BURN_ENABLED=0 ;;
+    1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT"; BURN_ENABLED=1 ;;
     *) IDLE_PROMPT="$(printf '%s' "$_idle_raw" | tr '\n' ' ')" ;;
 esac
 CODEXC_IDLE_PARK="$(normalize_uint CODEXC_IDLE_PARK "${CODEXC_IDLE_PARK:-2}" 2 1 10)"
@@ -450,7 +452,7 @@ turn_status() {  # $1=rollout $2=msg_out_file
 
 # ---- driver -----------------------------------------------------------------
 # States: idle -> task(work -> gate -> review) -> idle | halt.
-# .codingkeeper/loop.halt pauses feeding (auto-created when the loop parks itself).
+# .codingkeeper/loop.halt pauses feeding (auto-created through the locked helper).
 
 # one-time state-dir migration (v2.0: .codexc -> .codingkeeper). Runs before
 # anything creates the new dir; if a fresh scaffold already exists, the old
@@ -466,6 +468,10 @@ banner_set() {  # $1=横幅文本
     case "$1" in 📋*|🔧*|🔍*|🔥*) active=1 ;; esac
     status_write "$1" "${CODEXC_TOOL:-codex}" "$active" "${CK_TURN_TS:-0}"
     return 0
+}
+
+loop_pause() {  # Serialize runner parks with task acceptance.
+    python3 "$CK_COMMON_DIR/ck-leaf.py" halt "$1"
 }
 
 # Snapshot BEFORE every feed, including feedback. A worker may finish before
@@ -521,7 +527,7 @@ run_driver() {  # $1=pane
     register_project
     review_groups_prepare || return 1
     if ! leaf_recover || ! require_gate_check; then
-        touch .codingkeeper/loop.halt
+        loop_pause "automatic runner park" || return 1
         log "parked: acceptance recovery or required gate failed"
         return 1
     fi
@@ -543,8 +549,8 @@ run_driver() {  # $1=pane
         if [ -e ".codingkeeper/loop.halt" ]; then
             provider_wait_at=0
             if [ "$halted_logged" = "0" ]; then
-                banner_set "⛔ 已挂起: rm .codingkeeper/loop.halt 复燃"
-                log "halted: .codingkeeper/loop.halt present (rm it to resume)"
+                banner_set "⛔ 已挂起: ck resume 复燃"
+                log "halted: .codingkeeper/loop.halt present (run ck resume to resume)"
                 halted_logged=1
             fi
             continue
@@ -593,7 +599,7 @@ run_driver() {  # $1=pane
                 log "parked: worker turn exceeded ${CODEXC_TURN_TIMEOUT}s"
                 notify "循环挂起: 回合超过 ${CODEXC_TURN_TIMEOUT}s — $task"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
             fi
             if [ "$provider_waiting" = 1 ]; then
@@ -621,7 +627,7 @@ run_driver() {  # $1=pane
         if [ "$mode" = "idle" ]; then
             if ! line="$(queue_next ".codingkeeper/queue.md")"; then
                 log "parked: queue read failed"
-                mode="halt"; touch .codingkeeper/loop.halt
+                mode="halt"; loop_pause "automatic runner park" || return 1
                 continue
             fi
             if [ -z "$line" ]; then
@@ -638,7 +644,7 @@ run_driver() {  # $1=pane
                     continue
                 elif [ "$rc" != 0 ]; then
                     log "parked: invalid fuel exhaustion state"
-                    mode="halt"; touch .codingkeeper/loop.halt
+                    mode="halt"; loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 [ "$BURN_FUEL_STATE" != renewed ] || idle_count=0
@@ -646,13 +652,13 @@ run_driver() {  # $1=pane
                 task_kind="idle"; task="(idle 持续改进)"; task_b64=""
                 if ! burn_prompt_prepare; then
                     log "parked: invalid prompt fuel"
-                    mode="halt"; touch .codingkeeper/loop.halt
+                    mode="halt"; loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 task="(idle 持续改进: $BURN_PROMPT_ID)"
                 if ! leaf_begin ""; then
                     log "parked: leaf baseline failed"
-                    mode="halt"; touch .codingkeeper/loop.halt
+                    mode="halt"; loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 if ! feed_turn "$BURN_PROMPT"; then
@@ -679,7 +685,7 @@ run_driver() {  # $1=pane
             fi
             if ! leaf_begin "$task_b64"; then
                 log "parked: leaf baseline failed"
-                mode="halt"; touch .codingkeeper/loop.halt
+                mode="halt"; loop_pause "automatic runner park" || return 1
                 continue
             fi
             if ! feed_turn "[codexc-loop] 队列任务: $task —— 完成后若有代码改动请 git commit, 最后一条消息以 TASK_RESULT: DONE 结尾 (受阻则 TASK_RESULT: BLOCKED: 原因)"; then
@@ -710,7 +716,7 @@ run_driver() {  # $1=pane
             notify "循环挂起: 投喂后 ${CODEXC_LOOP_STALL}s 无进展 — 请检查 TUI ($task)"
             log "parked: no rollout progress for ${CODEXC_LOOP_STALL}s after feed"
             mode="halt"; phase=""
-            touch ".codingkeeper/loop.halt"
+            loop_pause "automatic runner park" || return 1
             continue
         fi
         if [ -z "$rollout" ] && [ "$phase" = work ]; then
@@ -719,7 +725,7 @@ run_driver() {  # $1=pane
         if [ -n "$feed_path" ] && [ "$rollout" != "$feed_path" ]; then
             log "parked: rollout changed during task; refusing another session's completion"
             mode="halt"; phase=""
-            touch ".codingkeeper/loop.halt"
+            loop_pause "automatic runner park" || return 1
             continue
         fi
         last_path="$rollout"; last_size="$cur_size"
@@ -757,7 +763,7 @@ run_driver() {  # $1=pane
                     notify "循环挂起: 任务连续报错需要人工处理 ($task)"
                     log "parked: turn keeps ending in error"
                     mode="halt"; phase=""
-                    touch ".codingkeeper/loop.halt"
+                    loop_pause "automatic runner park" || return 1
                 fi
                 continue
                 ;;
@@ -785,13 +791,13 @@ run_driver() {  # $1=pane
                 if [ "$task_kind" = "idle" ]; then
                     changed="$(leaf_changed)" || {
                         log "parked: leaf snapshot failed"
-                        mode="halt"; touch .codingkeeper/loop.halt
+                        mode="halt"; loop_pause "automatic runner park" || return 1
                         continue
                     }
                     if [ "$changed" = 0 ]; then
                         if ! burn_prompt_complete; then
                             log "parked: fuel completion failed"
-                            mode="halt"; touch .codingkeeper/loop.halt
+                            mode="halt"; loop_pause "automatic runner park" || return 1
                             continue
                         fi
                         # genuinely nothing to do: corroborated by the worker's
@@ -800,7 +806,7 @@ run_driver() {  # $1=pane
                         if [ "$idle_count" -ge "$BURN_NOOP_LIMIT" ]; then
                             if burn_rotating; then
                                 if ! burn_exhaust; then
-                                    mode="halt"; touch .codingkeeper/loop.halt
+                                    mode="halt"; loop_pause "automatic runner park" || return 1
                                     continue
                                 fi
                                 CK_TURN_TS=0; mode="idle"; phase=""
@@ -808,10 +814,10 @@ run_driver() {  # $1=pane
                                 notify "工程燃料已扫描完，等待新任务、源码变化或定时复查"
                                 continue
                             fi
-                            notify "锅炉熄火: 连续 $idle_count 轮无事可做 — 加任务到 queue.md 或 rm .codingkeeper/loop.halt 复燃"
+                            notify "锅炉熄火: 连续 $idle_count 轮无事可做 — 加任务到 queue.md 或 ck resume 复燃"
                             log "parked: $idle_count consecutive idle turns — nothing left to burn"
                             mode="halt"; phase=""
-                            touch ".codingkeeper/loop.halt"
+                            loop_pause "automatic runner park" || return 1
                             continue
                         fi
                         log "idle turn $idle_count/$BURN_NOOP_LIMIT: nothing to do — burning the standing prompt again"
@@ -826,14 +832,14 @@ run_driver() {  # $1=pane
                 notify "循环挂起: codex 报告 BLOCKED — $task"
                 log "parked: worker reported BLOCKED for: $task"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
                 ;;
             *)
                 notify "循环挂起: 回合结束但缺少 TASK_RESULT 标记 — $task"
                 log "parked: turn ended without TASK_RESULT marker (last message: $(python3 "$CK_COMMON_DIR/ck-log.py" --tail "$msgfile" 120))"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
                 ;;
         esac
@@ -848,7 +854,7 @@ run_driver() {  # $1=pane
             [ "$rc" != 125 ] || continue
             if [ "$rc" = 126 ]; then
                 log "parked: gate candidate changed or evidence failed"
-                mode="halt"; touch .codingkeeper/loop.halt
+                mode="halt"; loop_pause "automatic runner park" || return 1
                 continue
             fi
             if [ "$rc" -ne 0 ]; then
@@ -857,7 +863,7 @@ run_driver() {  # $1=pane
                     notify "循环挂起: gate 连续 $gate_rounds 次未通过 — $task"
                     log "parked: gate failed $gate_rounds times (tail: $(gate_tail "$gate_out"))"
                     mode="halt"; phase=""
-                    touch ".codingkeeper/loop.halt"
+                    loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 banner_set "🔧 gate 修复中 (第 $gate_rounds/$CODEXC_GATE_RETRIES 轮) — $task"
@@ -880,7 +886,7 @@ run_driver() {  # $1=pane
                 notify "循环挂起: 审查轮次超过 $CODEXC_REVIEW_ROUNDS 上限 — $task"
                 log "parked: review rounds exhausted"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
             fi
             banner_set "🔍 独立审查中 (streak $zero_streak/$CODEXC_REVIEW_PASS) — $task"
@@ -897,7 +903,7 @@ run_driver() {  # $1=pane
                 notify "循环挂起: 审查超时 (${CODEXC_REVIEW_TIMEOUT}s) — $task"
                 log "parked: review timed out (tail: $(review_tail "$review_out"))"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
             fi
             case "$bugs" in ''|*[!0-9]*) review_valid=0 ;; *) review_valid=1 ;; esac
@@ -913,12 +919,12 @@ run_driver() {  # $1=pane
                 notify "循环挂起: 审查输出无法解析 (无 BUGS: 行) — $task"
                 log "parked: review output unparseable (tail: $(review_tail "$review_out"))"
                 mode="halt"; phase=""
-                touch ".codingkeeper/loop.halt"
+                loop_pause "automatic runner park" || return 1
                 continue
             fi
             if ! leaf_verify; then
                 log "parked: review changed candidate"
-                mode="halt"; touch .codingkeeper/loop.halt
+                mode="halt"; loop_pause "automatic runner park" || return 1
                 continue
             fi
             if [ "$bugs" -gt 0 ]; then
@@ -947,12 +953,12 @@ run_driver() {  # $1=pane
                     notify "验收事务无法提交，任务保留待处理"
                     log "parked: acceptance transaction failed"
                     mode="halt"; phase=""
-                    touch .codingkeeper/loop.halt
+                    loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 if [ "$task_kind" = idle ] && ! burn_prompt_complete; then
                     log "parked: accepted fuel completion failed"
-                    mode="halt"; touch .codingkeeper/loop.halt
+                    mode="halt"; loop_pause "automatic runner park" || return 1
                     continue
                 fi
                 notify "任务通过验收: $task"
@@ -1012,7 +1018,7 @@ EOF
 - 每个 .codingkeeper/queue.md 里 ## ready 的任务由外部循环自动投喂; 完成实现并自测后 git commit(不要 push), 最后一条消息以 TASK_RESULT: DONE 结尾; 受阻用 TASK_RESULT: BLOCKED: 原因。
 - 独立审查发现 bug 时会回灌给你修复, 修复后同样以 TASK_RESULT: DONE 结尾。
 - 自评产生的后续任务写入 ## review-needed 分区(不要直接写 ## ready), 人工确认后才会执行。
-- burn 模式(默认开启): 队列空闲时循环会投喂持续改进指令; 确实无事可做时以 TASK_RESULT: DONE (idle) 结尾, 连续两遍燃料库无产出后自动熄火。
+- burn 模式(显式开启): 设置 CODEXC_LOOP_IDLE=1 后，队列空闲时循环会投喂持续改进指令; 确实无事可做时以 TASK_RESULT: DONE (idle) 结尾, 连续两遍燃料库无产出后自动熄火。
 EOF
         echo "  appended conventions to $agents_file"
     fi
@@ -1146,12 +1152,12 @@ TASK_RESULT: DONE" "$(cat "$d/msg1")"
     echo "== burn env parsing =="
         parse_idle() {
         case "$1" in
-            0|off|no|false) IDLE_PROMPT="" ;;
-            ""|1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT" ;;
+            ""|0|off|no|false) IDLE_PROMPT="" ;;
+            1|on|yes|true) IDLE_PROMPT="$IDLE_PROMPT_DEFAULT" ;;
             *) IDLE_PROMPT="$(printf '%s' "$1" | tr '\n' ' ')" ;;
         esac
     }
-    parse_idle ""; assert_eq "unset -> default ON" "$IDLE_PROMPT_DEFAULT" "$IDLE_PROMPT"
+    parse_idle ""; assert_eq "unset -> default OFF" "" "$IDLE_PROMPT"
     parse_idle "0"; assert_eq "off -> disabled" "" "$IDLE_PROMPT"
     parse_idle $'自定义\n提示'; assert_eq "custom flattened" "自定义 提示" "$IDLE_PROMPT"
 
@@ -1593,9 +1599,9 @@ cmd_selftest_integration() {
     sleep 2
     it_append_complete "$rolloc" "TASK_RESULT: DONE"
     it_wait "任务甲 accepted" "$root/proj/.codingkeeper/queue.md" '\- \[x\] 任务甲' 40
-    touch "$root/proj/.codingkeeper/loop.halt"
+    ( cd "$root/proj" && "$CK_COMMON_DIR/ck" pause "integration operator pause" )
     sleep 3
-    rm -f "$root/proj/.codingkeeper/loop.halt"
+    ( cd "$root/proj" && "$CK_COMMON_DIR/ck" resume )
     it_wait "任务乙 fed after resume" "$root/fed.log" '队列任务: 任务乙' 30
     sleep 2
     it_append_complete "$rolloc" "TASK_RESULT: DONE"
@@ -1638,7 +1644,7 @@ EOF
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0 0
     tmux new-session -d -s "$sess" -c "$root/proj" "$worker_cmd"
-    ( cd "$root/proj" && CODEX_HOME="$root/home" CODEXC_LOG_DIR="$root/home" CODEXC_LOOP_POLL=1 CODEXC_LOOP_NOTIFY=0 CODEXC_LOOP_ROLLOUT="$rolloc" \
+    ( cd "$root/proj" && CODEX_HOME="$root/home" CODEXC_LOG_DIR="$root/home" CODEXC_LOOP_POLL=1 CODEXC_LOOP_NOTIFY=0 CODEXC_LOOP_IDLE=1 CODEXC_LOOP_ROLLOUT="$rolloc" \
       CODEXC_REVIEW_CMD="$root/review.sh" \
       "$SELF" run "$sess" >> "$root/driver.log" 2>&1 ) &
     driver_pid=$!
@@ -1676,7 +1682,7 @@ EOF
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0 0
     tmux new-session -d -s "$sess" -c "$root/proj" "$worker_cmd"
-    ( cd "$root/proj" && CODEX_HOME="$root/home" CODEXC_LOG_DIR="$root/home" CODEXC_LOOP_POLL=1 CODEXC_LOOP_NOTIFY=0 CODEXC_LOOP_ROLLOUT="$rolloc" \
+    ( cd "$root/proj" && CODEX_HOME="$root/home" CODEXC_LOG_DIR="$root/home" CODEXC_LOOP_POLL=1 CODEXC_LOOP_NOTIFY=0 CODEXC_LOOP_IDLE=1 CODEXC_LOOP_ROLLOUT="$rolloc" \
       CODEXC_REVIEW_CMD="$root/review.sh" \
       "$SELF" run "$sess" >> "$root/driver.log" 2>&1 ) &
     driver_pid=$!

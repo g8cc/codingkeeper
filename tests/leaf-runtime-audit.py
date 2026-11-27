@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Leaf value/acceptance regressions with local workers and a private HOME."""
 import base64
+import fcntl
 import importlib.util
 import json
 import os
@@ -267,12 +268,199 @@ run_runner
         self.assertFalse((Path(directory) / 'accepted.json').exists())
         self.assertEqual(outside.read_text(), transaction['line'])
 
+    def test_recovery_rejects_forged_pending_and_keeps_receipt_inside_evidence(self):
+        before = self.queue.read_bytes()
+        after = before.replace(b'- [ ] task', b'- [x] task')
+        outside = self.world / 'outside-receipt'
+        ident = 'a' * 32
+        tx = {
+            'id': ident,
+            'directory': str(outside),
+            'before': base64.b64encode(before).decode(),
+            'after': base64.b64encode(after).decode(),
+            'mode': 0o600,
+            'line': 'forged | accepted\n',
+            'baseline': '0' * 64,
+            'candidate': '1' * 64,
+        }
+        (self.state / 'acceptance.pending.json').write_text(json.dumps(tx))
+        result = self.helper('recover', check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertFalse((self.state / 'journal').exists())
+        self.assertFalse(outside.exists())
+        self.assertTrue((self.state / 'acceptance.pending.json').exists())
+
+    def pending_acceptance(self, task='task'):
+        token = base64.b64encode(task.encode()).decode()
+        directory = Path(self.helper('begin', token).stdout.strip())
+        self.helper('candidate', directory)
+        (self.state / 'journal').mkdir()
+        self.helper('accept', directory, token, 'accepted', check=False)
+        (self.state / 'journal').rmdir()
+        pending = self.state / 'acceptance.pending.json'
+        return directory, pending, json.loads(pending.read_text())
+
+    def test_recovery_rejects_a_transition_for_a_different_ready_task(self):
+        self.queue.write_text('## ready\n- [ ] task\n- [ ] sibling\n')
+        _directory, pending, transaction = self.pending_acceptance()
+        before = base64.b64decode(transaction['before'])
+        transaction['after'] = base64.b64encode(
+            before.replace(b'- [ ] sibling', b'- [x] sibling')).decode()
+        pending.write_text(json.dumps(transaction))
+
+        result = self.helper('recover', check=False)
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertFalse((self.state / 'journal').exists())
+
+    def test_recovery_rejects_a_symlinked_leaf_at_its_canonical_path(self):
+        directory, pending, _transaction = self.pending_acceptance()
+        outside = self.world / 'moved-leaf'
+        directory.rename(outside)
+        directory.symlink_to(outside, target_is_directory=True)
+        # The symlink target may itself be outside evidence; either way the
+        # recorded leaf path must remain an actual directory entry.
+        result = self.helper('recover', check=False)
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue(pending.exists())
+        self.assertFalse((outside / 'accepted.json').exists())
+        self.assertIn('- [ ] task', self.queue.read_text())
+
+    def test_acceptance_supports_checkbox_syntax_inside_task_title(self):
+        task = 'repair literal - [ ] checkbox syntax'
+        self.queue.write_text('## ready\n- [ ] ' + task + '\n')
+        token = base64.b64encode(task.encode()).decode()
+        directory = self.helper('begin', token).stdout.strip()
+        self.helper('candidate', directory)
+
+        result = self.helper('accept', directory, token, 'accepted', check=False)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('- [x] ' + task, self.queue.read_text())
+
+    def test_manual_halt_waits_for_acceptance_lock(self):
+        lock_path = self.state / 'acceptance.lock'
+        with lock_path.open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                ['python3', str(ROOT / 'ck-leaf.py'), 'halt', 'operator pause'],
+                cwd=self.world, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.2)
+            self.assertFalse((self.state / 'loop.halt').exists(), 'halt must share acceptance lock')
+            self.assertIsNone(process.poll(), 'halt should still be waiting for the lock')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertEqual((self.state / 'loop.halt').read_text(), 'operator pause')
+
+    def test_halt_base64_helpers_preserve_exact_bytes_and_existing_pause(self):
+        halt = self.state / 'loop.halt'
+        payload = b'model quota exhausted\n\n\xff'
+        created = self.helper('halt-create-b64', base64.b64encode(payload).decode())
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        self.assertEqual(halt.read_bytes(), payload)
+        encoded = self.helper('halt-read-b64')
+        self.assertEqual(base64.b64decode(encoded.stdout.strip()), payload)
+
+        halt.write_bytes(b'operator pause\n')
+        again = self.helper('halt-create-b64', base64.b64encode(payload).decode())
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(halt.read_bytes(), b'operator pause\n',
+                         'conditional restore must never replace a newer halt')
+
+    def test_halt_base64_reader_rejects_symlink(self):
+        target = self.world / 'outside-halt'
+        target.write_bytes(b'operator pause')
+        (self.state / 'loop.halt').symlink_to(target)
+        result = self.helper('halt-read-b64', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_bytes(), b'operator pause')
+
+    def test_public_pause_command_waits_for_acceptance_lock(self):
+        lock_path = self.state / 'acceptance.lock'
+        with lock_path.open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                [str(ROOT / 'ck'), 'pause', 'manual CLI pause'],
+                cwd=self.world, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.2)
+            self.assertFalse((self.state / 'loop.halt').exists(), 'public pause must wait for acceptance lock')
+            self.assertIsNone(process.poll(), 'public pause should still be waiting for the lock')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertEqual((self.state / 'loop.halt').read_text(), 'manual CLI pause')
+
+    def test_public_resume_command_waits_for_acceptance_lock(self):
+        halt = self.state / 'loop.halt'
+        halt.write_text('operator pause')
+        lock_path = self.state / 'acceptance.lock'
+        with lock_path.open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                [str(ROOT / 'ck'), 'resume'],
+                cwd=self.world, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.2)
+            self.assertTrue(halt.exists(), 'public resume must wait for acceptance lock')
+            self.assertIsNone(process.poll(), 'public resume should still be waiting for the lock')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertFalse(halt.exists())
+
+    def test_conditional_resume_preserves_replaced_manual_pause(self):
+        halt = self.state / 'loop.halt'
+        halt.write_text('automatic transient park')
+        old_signature = self.helper('halt-signature').stdout.strip()
+        pause = subprocess.run([str(ROOT / 'ck'), 'pause', 'operator took over'], cwd=self.world,
+                               env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(pause.returncode, 0, pause.stdout + pause.stderr)
+        self.assertNotEqual(self.helper('halt-signature').stdout.strip(), old_signature)
+
+        resumed = self.helper('resume-if-match', old_signature, check=False)
+
+        self.assertEqual(resumed.returncode, 3, resumed.stdout + resumed.stderr)
+        self.assertEqual(halt.read_text(), 'operator took over')
+
+    def test_tui_runner_uses_serialized_halt_writer(self):
+        source = (ROOT / 'codexc-loop').read_text().split('# ---- dispatch', 1)[0]
+        self.assertNotIn('touch .codingkeeper/loop.halt', source)
+        self.assertNotIn('touch ".codingkeeper/loop.halt"', source)
+        self.assertIn('ck-leaf.py" halt', source)
+
+    def test_tui_park_helper_waits_for_acceptance_lock(self):
+        source = (ROOT / 'codexc-loop').read_text().split('# ---- dispatch', 1)[0]
+        lock_path = self.state / 'acceptance.lock'
+        with lock_path.open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                ['/bin/bash', '-c', source + '\nloop_pause "TUI automatic park"', str(ROOT / 'codexc-loop')],
+                cwd=self.world, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.2)
+            self.assertFalse((self.state / 'loop.halt').exists(), 'TUI park must wait for acceptance lock')
+            self.assertIsNone(process.poll(), 'TUI park should still be waiting for the lock')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertEqual((self.state / 'loop.halt').read_text(), 'TUI automatic park')
+
     def test_recovery_after_queue_write_is_idempotent_and_repairs_partial_line(self):
         directory = self.helper('begin', 'dGFzaw==').stdout.strip()
         self.helper('candidate', directory)
         (self.state / 'journal').mkdir()
         self.helper('accept', directory, 'dGFzaw==', 'accepted', check=False)
         tx = json.loads((self.state / 'acceptance.pending.json').read_text())
+        # Pending records written before the explicit top-level binding field
+        # remain recoverable from their leaf.json metadata.
+        tx.pop('task_b64', None)
+        (self.state / 'acceptance.pending.json').write_text(json.dumps(tx))
         (self.state / 'journal').rmdir()
         # Simulate a kill after queue publication and a partial journal append.
         self.queue.write_bytes(base64.b64decode(tx['after']))

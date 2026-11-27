@@ -398,15 +398,97 @@ def prune_evidence_locked():
     sync_dir(evidence)
 
 
+def _pending_bytes(value, name):
+    if not isinstance(value, str) or len(value) > 8 * 1024 * 1024:
+        raise ValueError('pending ' + name + ' must be a bounded base64 string')
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError, base64.binascii.Error) as error:
+        raise ValueError('pending ' + name + ' is not valid base64') from error
+    return data
+
+
+def validate_pending(tx):
+    """Validate recovery metadata before it can mutate queue/journal/evidence.
+
+    Pending state is still written in the project workspace, so this is an
+    integrity/ambiguity check rather than an OS security boundary.  In
+    particular, only the evidence directory belonging to the recorded leaf is
+    accepted; arbitrary receipt paths and queue transitions are rejected.
+    """
+    if not isinstance(tx, dict):
+        raise ValueError('pending acceptance must be an object')
+    ident = tx.get('id')
+    if not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{32}', ident):
+        raise ValueError('pending acceptance has an invalid leaf id')
+    directory = tx.get('directory')
+    if not isinstance(directory, str) or '\0' in directory:
+        raise ValueError('pending acceptance has an invalid evidence path')
+    evidence = STATE / 'evidence'
+    if evidence.is_symlink() or not evidence.is_dir():
+        raise ValueError('pending acceptance evidence root is unavailable')
+    expected = evidence.resolve() / ident
+    supplied = Path(directory)
+    # Check the evidence leaf itself before resolve(): resolve() erases a
+    # symlink at that final path and could otherwise bless a directory moved
+    # outside the evidence root. The root is independently required to be a
+    # real directory above.
+    if (supplied.is_symlink() or os.path.abspath(str(supplied)) != str(expected)
+            or not expected.is_dir()):
+        raise ValueError('pending acceptance evidence path is outside its leaf directory')
+    actual = expected
+    info = read_json(actual / 'leaf.json')
+    if not isinstance(info, dict) or info.get('id') != ident:
+        raise ValueError('pending acceptance leaf metadata does not match its id')
+    baseline = read_json(actual / 'baseline.json')
+    candidate = read_json(actual / 'candidate.json')
+    for name, manifest_value in (('baseline', baseline), ('candidate', candidate)):
+        if not isinstance(manifest_value, dict) or not isinstance(manifest_value.get('files'), dict):
+            raise ValueError('pending acceptance has an invalid ' + name + ' manifest')
+        recorded = tx.get(name)
+        if not isinstance(recorded, str) or not re.fullmatch(r'[0-9a-f]{64}', recorded):
+            raise ValueError('pending acceptance has an invalid ' + name + ' fingerprint')
+        if fingerprint(manifest_value) != recorded:
+            raise ValueError('pending acceptance ' + name + ' manifest changed')
+    line = tx.get('line')
+    if (not isinstance(line, str) or len(line) > 64 * 1024 or '\0' in line
+            or not line.endswith('\n') or '\n' in line[:-1]):
+        raise ValueError('pending acceptance has an invalid journal line')
+    marker = '| receipt=' + ident + ' | evidence=' + str(actual) + '\n'
+    if marker not in line:
+        raise ValueError('pending acceptance journal line is not bound to its evidence')
+    before = _pending_bytes(tx.get('before'), 'before')
+    after = _pending_bytes(tx.get('after'), 'after')
+    queue_items(before); queue_items(after)
+    task_b64 = tx.get('task_b64', info.get('task_b64'))
+    if not isinstance(task_b64, str) or len(task_b64) > 256 * 1024:
+        raise ValueError('pending acceptance has an invalid task binding')
+    try:
+        task = base64.b64decode(task_b64, validate=True).decode('utf-8') if task_b64 else ''
+    except (ValueError, TypeError, base64.binascii.Error, UnicodeError) as error:
+        raise ValueError('pending acceptance task binding is not valid UTF-8 base64') from error
+    leaf_task = info.get('task_b64')
+    if leaf_task != task_b64:
+        raise ValueError('pending acceptance task does not match its leaf metadata')
+    if task_b64:
+        if done_queue(before, task) != after:
+            raise ValueError('pending acceptance queue transition does not complete its bound task')
+    elif before != after:
+        raise ValueError('idle acceptance must not change the queue')
+    mode = tx.get('mode')
+    if not isinstance(mode, int) or mode < 0 or mode > 0o777:
+        raise ValueError('pending acceptance has an invalid queue mode')
+    return before, after
+
+
 def recover_locked():
     pending = STATE / 'acceptance.pending.json'
     if not pending.exists():
         return
     tx = read_json(pending)
+    before, after = validate_pending(tx)
     queue = STATE / 'queue.md'
     journal = STATE / 'journal'
-    before = base64.b64decode(tx['before'])
-    after = base64.b64decode(tx['after'])
     current = read_queue(queue)
     if current not in (before, after):
         raise ValueError('pending acceptance conflicts with queue edits; inspect acceptance.pending.json')
@@ -466,6 +548,50 @@ def locked(action):
         action()
 
 
+def halt_signature():
+    try:
+        info = os.lstat(STATE / 'loop.halt')
+    except FileNotFoundError:
+        return 'missing'
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('loop.halt must be a regular file')
+    return '{}:{}:{}:{}:{}'.format(info.st_dev, info.st_ino, info.st_mtime_ns,
+                                   info.st_ctime_ns, info.st_size)
+
+
+def read_halt():
+    path = STATE / 'loop.halt'
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('loop.halt must be a regular file')
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as source:
+        opened = os.fstat(source.fileno())
+        if (not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
+            raise ValueError('loop.halt changed while reading')
+        return source.read()
+
+
+def create_halt_if_missing(data):
+    fd, temporary = tempfile.mkstemp(prefix='.halt-', dir=STATE)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        created = False
+        try:
+            os.link(temporary, STATE / 'loop.halt')
+            sync_dir(STATE)
+            created = True
+        except FileExistsError:
+            pass  # an existing operator/runner pause is authoritative
+    finally:
+        os.unlink(temporary)
+    return created
+
+
 def accept(directory, task_b64, detail):
     if (STATE / 'loop.halt').exists():
         raise ValueError('manual halt prevents new acceptance')
@@ -480,6 +606,7 @@ def accept(directory, task_b64, detail):
     line += ' | receipt=' + info['id'] + ' | evidence=' + str(directory) + '\n'
     tx = {'id': info['id'], 'directory': str(directory.resolve()), 'before': base64.b64encode(before).decode(),
           'after': base64.b64encode(after).decode(), 'mode': stat.S_IMODE(queue.stat().st_mode), 'line': line,
+          'task_b64': task_b64,
           'baseline': fingerprint(manifest(directory, 'baseline')), 'candidate': fingerprint(manifest(directory, 'candidate'))}
     def commit():
         recover_locked()
@@ -512,19 +639,82 @@ def main():
             print('not-found'); return
         atomic(path, after, stat.S_IMODE(path.stat().st_mode)); print('marked')
     elif command == 'halt':
-        STATE.mkdir(exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix='.halt-', dir=STATE)
-        try:
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(sys.argv[2])
-                stream.flush(); os.fsync(stream.fileno())
+        reason = sys.argv[2]
+        locked(lambda: create_halt_if_missing(reason.encode('utf-8')))
+    elif command == 'halt-read-b64':
+        print(base64.b64encode(read_halt()).decode('ascii'))
+    elif command == 'halt-create-b64':
+        payload = base64.b64decode(sys.argv[2].encode('ascii'), validate=True)
+        locked(lambda: create_halt_if_missing(payload))
+    elif command == 'halt-park':
+        result = []
+        def create_park_halt():
+            created = create_halt_if_missing(sys.argv[2].encode('utf-8'))
+            result.append(('created:' if created else 'existing:') + halt_signature())
+        locked(create_park_halt)
+        print(result[0])
+    elif command == 'pause':
+        reason = sys.argv[2] if len(sys.argv) > 2 else 'operator pause'
+        def create_manual_halt():
+            path = STATE / 'loop.halt'
+            mode = 0o600
             try:
-                os.link(temporary, STATE / 'loop.halt')
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('loop.halt must be a regular file')
+                mode = stat.S_IMODE(info.st_mode)
+            except FileNotFoundError:
+                pass
+            atomic(path, reason.encode('utf-8'), mode)
+        locked(create_manual_halt)
+    elif command == 'resume':
+        def remove_halt():
+            path = STATE / 'loop.halt'
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('loop.halt must be a regular file')
+            path.unlink()
+            sync_dir(STATE)
+        locked(remove_halt)
+    elif command == 'halt-signature':
+        print(halt_signature())
+    elif command == 'resume-if-match':
+        expected = sys.argv[2]
+        result = []
+        def remove_matching_halt():
+            current = halt_signature()
+            if current == 'missing':
+                result.append('missing')
+            elif current != expected:
+                result.append('changed')
+            else:
+                (STATE / 'loop.halt').unlink()
                 sync_dir(STATE)
-            except FileExistsError:
-                pass  # an existing operator/runner pause is authoritative
-        finally:
-            os.unlink(temporary)
+                result.append('removed')
+        locked(remove_matching_halt)
+        print(result[0])
+        if result[0] == 'changed':
+            sys.exit(3)
+    elif command == 'spawn-if-unhalted':
+        log_path = Path(sys.argv[2])
+        result = []
+        def spawn_unhalted():
+            if (STATE / 'loop.halt').exists():
+                result.append(False)
+                return
+            with open(log_path, 'ab') as output:
+                subprocess.Popen(['nohup', 'zcodec', 'run'], stdin=subprocess.DEVNULL,
+                                 stdout=output, stderr=subprocess.STDOUT,
+                                 close_fds=True, start_new_session=True)
+            result.append(True)
+        locked(spawn_unhalted)
+        if not result[0]:
+            print('halted')
+            sys.exit(1)
+        print('spawned')
     elif command == 'begin':
         locked(lambda: begin(sys.argv[2]))
     elif command == 'recover':

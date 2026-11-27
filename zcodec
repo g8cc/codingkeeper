@@ -3,7 +3,7 @@
 #
 #   zcodec                  非自动: 唤起 ZCode 桌面应用 (交互界面本体)
 #   zcodec <zcode 参数>      透传给 zcode.cjs (login/version/skills/...)
-#   zcodec run              自动: headless 无人值守 runner (队列/gate/审查/burn)
+#   zcodec run              自动: headless 无人值守 runner (队列/gate/审查; burn 需显式开启)
 #   zcodec init             项目脚手架
 #   zcodec status           跨项目总览
 #   zcodec leaves [args]    离线审计叶子队列 (不调用模型)
@@ -34,7 +34,7 @@ case "${1:-}" in
         # 工作日白天不下发；周末由共享策略放行。显式空值为人工覆盖。
         export CODEXC_ACTIVE_WINDOW="${CODEXC_ACTIVE_WINDOW-23:00-09:00}"
         export CODEXC_ACTIVE_TZ="${CODEXC_ACTIVE_TZ:-Asia/Shanghai}"
-        export CODEXC_LOOP_IDLE="${CODEXC_LOOP_IDLE:-1}"
+        export CODEXC_LOOP_IDLE="${CODEXC_LOOP_IDLE:-0}"
         export CODEXC_REQUIRE_GATE=1
         shift; hl run "$@" ;;
     leaves)

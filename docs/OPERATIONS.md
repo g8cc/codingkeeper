@@ -37,8 +37,8 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
                              waiting_fuel: 在线等待 → 新任务/新 Prompt 自动复燃
 ```
 
-任何 park 都可以复燃：`rm .codingkeeper/loop.halt`（runner 若在运行会自动继续；
-已退出的重新 `... run` 一次）。
+任何 park 都可以复燃：在项目目录执行 `ck resume`（runner 若在运行会自动继续；
+已退出的重新 `... run` 一次）。需要人工暂停时执行 `ck pause [原因]`；暂停和复燃都与任务验收共享事务锁。
 
 ## 三、情况 → 处理 对照表
 
@@ -47,9 +47,9 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
 | 情况 | 处理 |
 |---|---|
 | 队列有任务 | 从 `## ready` 顶部逐条投喂；完成后勾选进 `## done` |
-| 队列空（burn 默认开） | 投喂持续改进指令: 先按 worker 自己说的下一步做，否则做十维收尾审查（正确性/安全/性能/可靠/鲁棒/可维护/测试/依赖/可观测/文档），发现问题小步 commit 修复 |
+| 队列空（burn 显式开启） | 默认等待新任务；设置 `CODEXC_LOOP_IDLE=1` 后才投喂持续改进指令，并按十维收尾审查发现问题小步 commit 修复 |
 | worker 自评的后续任务 | 写进 `## review-needed`，**人工确认**挪到 `## ready` 才会执行 |
-| 内置燃料库连续两遍无产出 | 在线 waiting_fuel，不请求模型；新任务或 Prompt 变更自动复燃 |
+| 内置燃料库连续两遍无产出 | 在线 waiting_fuel，不请求模型；新任务或 Prompt 变更自动复燃；源码指纹默认每 60 秒复查一次，可用 `CODEXC_SOURCE_RECHECK=0` 恢复每轮复查 |
 | worker 完成但无 TASK_RESULT 标记 | park + 通知（防止半成品当交付） |
 | worker 报 TASK_RESULT: BLOCKED | park + 通知（等人工解锁） |
 | 队列行被 worker 中途改写 | 验收时勾选失配 → park 等人工核对（不会无限重投） |
@@ -104,7 +104,7 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
 | worker 会话/进程死亡 | 驱动自回收（无孤儿、无虚假验收） |
 | TUI gate/review 被可用时段或人工操作中断 | 保留当前验收阶段；review 中断不消耗审查/解析预算，gate/review 等待不按 worker 无进展处理；人工 halt 仍优先 |
 | headless gate/review/修复回合因时段或交互暂停 | 在当前阶段等待恢复，保留审查与失败预算；不重新投喂已完成主任务，恢复 gate/review 前核验候选未变；人工 halt 仍停止 |
-| 用户想暂停 | `touch .codingkeeper/loop.halt`；复燃 `rm .codingkeeper/loop.halt` |
+| 用户想暂停/复燃 | 在项目目录执行 `ck pause [原因]` / `ck resume`；两条命令都与任务验收共享事务锁 |
 | dry 试跑 | `CODEXC_LOOP_DRY=1`（TUI 通道跑完首条即停；headless 只记录不执行） |
 
 ### 环境与边界
@@ -201,7 +201,7 @@ install 自动编译（Swift/AppKit，`desktop/CodingKeeperBar.swift`）。
 
 ## 交互会话的夜间空闲接管
 
-`codexc` 的交互 TUI 可在新加坡时间工作日23:00–09:00或周末内，连续空闲 600 秒后接入已有队列循环。`CODEXC_NIGHT_IDLE=0` 或 `--no-loop` 关闭；`CODEXC_NIGHT_IDLE`、`CODEXC_NIGHT_WINDOW`、`CODEXC_NIGHT_TZ` 分别设置空闲秒数、接管时段和时区。已有显式 loop 或定时投喂时不启动该监视器。
+`codexc` 的交互 TUI 默认不会自动接管。设置 `CODEXC_NIGHT_IDLE=600` 后，才会在新加坡时间工作日23:00–09:00或周末内连续空闲指定秒数，再接入已有队列循环；`CODEXC_NIGHT_IDLE=0`（默认）或 `--no-loop` 关闭。`CODEXC_NIGHT_WINDOW`、`CODEXC_NIGHT_TZ` 分别设置接管时段和时区。已有显式 loop 或定时投喂时不启动该监视器。
 
 接管要求 pane 所有者、项目及工具匹配、Git 项目有真实 gate、没有 `loop.halt`、输入框为空且画面持续稳定；Codex、Claude、Pi 的已知输入框布局可识别，OpenCode 与未知布局暂不接管。交接前再次检查；每个交互会话只交接一次，不自动重启已暂停的循环。这里的时段限制控制交接时机，循环运行时段仍由 `CODEXC_ACTIVE_WINDOW` 和 `CODEXC_ACTIVE_TZ` 控制。
 
@@ -216,7 +216,7 @@ ZCode 的窗口不改变 `codexc-daily`（该入口仅负责 Codex）的调度�
 ## 叶子队列审计与恢复
 
 - `ck leaves --registry`：离线结构检查。错误返回非零，质量提示需要结合源码判断；不会跑 gate/worker。
-- `zcodec run`：默认轮换工程 Prompt 持续 burn；CODEXC_LOOP_IDLE=0 时空队列等待，占位 gate 直接挂起。正式 gate 的业务覆盖仍由项目维护者负责，不能从任意 shell 代码自动证明。
+- `zcodec run`：默认只执行 ready 队列；设置 `CODEXC_LOOP_IDLE=1` 才轮换工程 Prompt 持续 burn。占位 gate 直接挂起。正式 gate 的业务覆盖仍由项目维护者负责，不能从任意 shell 代码自动证明。
 - `ck-init-furnace` 生成的渐进式 gate 在项目根目录发现 `pyproject.toml`、`pytest.ini` 或 `setup.cfg` 时运行 `python3 -m pytest -q`。收集出错、零测试或断言失败都会阻止验收，gate 日志保留 pytest 的诊断。脚手架会保留已有 gate，如需修正旧模板，请在项目的 `.codingkeeper/gate.sh` 中将 `--collect-only` 条件块替换为直接运行测试的命令，并保留 `set -e`。
 - 续行必须缩进；待依赖的任务放 `## blocked`，已实现但缺验收的任务放 `## review-needed`。runner 不自动把依赖当完成。
 - `.codingkeeper/acceptance.pending.json` 是未提交完的验收事务。恢复会核对队列前/后内容并幂等补齐 journal/receipt；队列已被外部修改则停住供核对。不要随意删除它或手工勾选以绕过失败。
@@ -226,7 +226,7 @@ ZCode 的窗口不改变 `codexc-daily`（该入口仅负责 Codex）的调度�
 
 ## 工程燃料与受管进程
 
-`ck prompts list/show/add` 管理44类通用、已启用领域及 `.codingkeeper/prompts/*.md` 项目燃料；`packs/enable/disable` 查看和原子配置领域包，配置保存在 fuel-packs.json；`ck enqueue` 接受文本、`--file` 或 `--prompt`，与验收共享锁。轮换游标持久化，任务优先于 burn；默认两遍燃料库无源文件产出后在线等待新料，不发送模型请求；新任务或项目 Prompt 变更自动恢复。验收一个队列任务后重置空转计数。自定义 CODEXC_LOOP_IDLE 文本不轮换；CODEXC_PROMPT_ROTATION=0 保留单条通用指令。
+ck prompts list/show/add 管理44类通用、已启用领域及 .codingkeeper/prompts/*.md 项目燃料；packs/enable/disable 查看和原子配置领域包，配置保存在 fuel-packs.json；ck enqueue 接受文本、--file 或 --prompt，与验收共享锁。轮换游标持久化，队列任务优先。只有设置 CODEXC_LOOP_IDLE=1 显式开启 burn 时，才会在空队列轮换燃料；连续两遍无源码产出后在线等待新料，不发送模型请求，新任务或项目 Prompt 变更自动恢复。默认不自动 burn。验收一个队列任务后重置空转计数。自定义 CODEXC_LOOP_IDLE 文本不轮换；CODEXC_PROMPT_ROTATION=0 保留单条通用指令。
 
 headless worker、gate、reviewer 使用独立的受管进程组。阶段结束先清理后台组成员再验证源码；runner 被 SIGKILL 后，监护进程发现 owner 消失会停止本组。主动创建新 session 的守护进程不属于这个进程组；需要由项目 gate/工具自身管理。headless evidence 保留 worker Prompt、输出及 burn 目标。
 
@@ -236,4 +236,4 @@ headless worker、gate、reviewer 使用独立的受管进程组。阶段结束�
 
 ## 改进燃料与晨报
 
-内置目录为44类通用改进燃料及17包/85类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。队列空时持续轮换；两遍无改动后在线等待，默认每小时复查，源码/燃料变化即时复燃。待人类决策的事项用 `ck propose --file decision.md` 记录到 review-needed，早晨 `ck morning` 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和 [领域指南](FUEL-DOMAINS.md)，回归结果见 [领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。
+内置目录为44类通用改进燃料及17包/85类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。显式设置 CODEXC_LOOP_IDLE=1 的运行实例才会在队列空时持续轮换；两遍无改动后在线等待，默认每小时复查。等待燃料时，ready 队列与燃料变化每轮检查，源码指纹默认每60秒复查；可用 CODEXC_SOURCE_RECHECK=0 改为每轮复查。待人类决策的事项用 ck propose --file decision.md 记录到 review-needed，早晨 ck morning 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和[领域指南](FUEL-DOMAINS.md)，回归结果见[领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。

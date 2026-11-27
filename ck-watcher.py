@@ -33,7 +33,14 @@ def main_codex_rollout(sessions, project, candidates=None, max_age=None):
             ranked.append((info.st_mtime_ns, str(path)))
         except OSError:
             continue
-    for _stamp, path in sorted(ranked, reverse=True):
+    # cwd identifies a project, not a TUI pane.  If more than one live-looking
+    # main thread belongs to the same project, choosing the newest one can
+    # consume another pane's completion and feed/park the wrong session.
+    # There is no reliable pane-to-app-server-thread identity in the rollout
+    # files, so fail closed until the caller supplies an unambiguous candidate.
+    matches = []
+    seen_matches = set()
+    for stamp, path in sorted(ranked, reverse=True):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             with os.fdopen(fd, 'rb') as source:
@@ -58,9 +65,17 @@ def main_codex_rollout(sessions, project, candidates=None, max_age=None):
                     if isinstance(origin, str) and origin.lower().startswith('subagent'):
                         break
                     if isinstance(cwd, str) and cwd and os.path.realpath(cwd) == project:
-                        return path
+                        if path not in seen_matches:
+                            seen_matches.add(path)
+                            matches.append((stamp, path))
+                        break
         except OSError:
             continue
+    if len(matches) == 1:
+        return matches[0][1]
+    # Directory fallback also sees historical sessions.  Without a pane/session
+    # identity, age cannot prove which main thread owns this pane; fail closed
+    # for every multiple-match case rather than consuming another session.
     return ''
 
 

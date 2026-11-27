@@ -87,6 +87,27 @@ class CodexDiscoveryTests(unittest.TestCase):
             with self.subTest(lane=lane):
                 self.assertEqual(self.discover(lane, [self.child]), '')
 
+    def test_same_project_multiple_main_sessions_fail_closed(self):
+        # cwd alone cannot tell which app-server thread belongs to this pane.
+        # A newer sibling must not silently become the loop/watcher's source.
+        sibling = self.rollout('sibling', 'vscode', 3)
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, [self.parent, sibling]), '')
+                self.assertEqual(self.discover(lane), '')
+
+    def test_stale_history_plus_current_main_still_fails_closed(self):
+        # A project's old main rollout can remain beside a new one indefinitely.
+        # Age does not prove which main thread belongs to the current pane.
+        old = time.time() - 2 * 86400
+        os.utime(self.parent, (old, old))
+        current = self.rollout('current', 'vscode', 20)
+        # The unattended loop has no pane/thread identity and must stay
+        # fail-closed.  The interactive watcher already applies its separate
+        # 300-second activity fallback and may select the fresh candidate.
+        self.assertEqual(self.discover('loop'), '')
+        self.assertEqual(self.discover('watcher'), str(current))
+
     def test_legacy_header_and_symlinked_cwd_still_match(self):
         alias = self.world / 'project-alias'
         alias.symlink_to(self.world, target_is_directory=True)

@@ -551,9 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var nowDoneKeys = Set<String>()
         for (proj, st) in cachedStatuses {
             if st.parked {
-                events.append(("⏸ \(st.name) 自动循环已暂停", "加任务到 queue.md 或 rm loop.halt 复燃"))
+                events.append(("⏸ \(st.name) 自动循环已暂停", "加任务到 queue.md 或 ck resume 复燃"))
                 attention.append((name: st.name, tool: st.tool.isEmpty ? "codex" : st.tool,
-                                  reason: "自动循环已暂停 (rm loop.halt 复燃)"))
+                                  reason: "自动循环已暂停 (ck resume 复燃)"))
             } else if st.waiting {
                 attention.append((name: st.name, tool: st.tool.isEmpty ? "codex" : st.tool,
                                   reason: waitingDescription(st)))

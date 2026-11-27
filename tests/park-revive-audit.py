@@ -3,7 +3,9 @@
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -76,7 +78,7 @@ class ParkReviveAudit(unittest.TestCase):
         watch = self.read('burn-watch.sh')
         for needle in ('*"review rounds exhausted"*', '*"review output unparseable"*'):
             self.assertIn(needle, watch, f'sweep must auto-revive {needle}')
-        self.assertGreaterEqual(watch.count('if revive_parked "$d"; then'), 2)
+        self.assertGreaterEqual(watch.count('if revive_parked "$d" "$halt_token"; then'), 2)
         self.assertIn('复燃#$proj#', watch, 'review-park revive must share the 2/day budget')
         self.assertIn('复燃超限(2) — 审核 park 留档待人', watch)
 
@@ -99,6 +101,79 @@ class ParkReviveAudit(unittest.TestCase):
         fallback_body = '\n'.join(lines[fallback_line:])
         self.assertNotIn('rm -f', fallback_body,
                          'the *) fallback must not clear halts')
+
+    def test_operator_pause_between_watchdog_check_and_spawn_wins(self):
+        """A pause racing revive must prevent launch and must not count as a revival."""
+        watch = self.read('burn-watch.sh')
+        start = watch.index('revive() {')
+        end = watch.index('\n}', start) + 2
+        revive = watch[start:end]
+        with tempfile.TemporaryDirectory(prefix='ck-revive-race-', dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            state = project / '.codingkeeper'
+            state.mkdir(parents=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            launch_log = root / 'launch.log'
+            python = fake_bin / 'python3'
+            python.write_text(
+                '#!/bin/bash\n'
+                '"$CK_TEST_PYTHON" "$CK_TEST_ROOT/ck-leaf.py" pause "operator pause"\n'
+                'exec "$CK_TEST_PYTHON" "$@"\n')
+            python.chmod(0o755)
+            nohup = fake_bin / 'nohup'
+            nohup.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CK_TEST_LAUNCH_LOG"\n')
+            nohup.chmod(0o755)
+            body = (
+                'LOG="$CK_TEST_ROOT/watch.log"; WATCH_DIR="$CK_TEST_ROOT"; export LOG WATCH_DIR\n'
+                'watch_window_open() { return 0; }\n' + revive + '\n'
+                'if revive "$1"; then rc=0; else rc=$?; fi\n'
+                'printf "%s\\n" "$rc"')
+            result = subprocess.run(
+                ['/bin/bash', '-c', body, 'race-test', str(project)],
+                cwd=project, capture_output=True, text=True,
+                env={**os.environ, 'HOME': str(root), 'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'],
+                     'CK_TEST_ROOT': str(REPO), 'CK_TEST_PYTHON': sys.executable,
+                     'CK_TEST_LAUNCH_LOG': str(launch_log)}, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(result.stdout.strip(), '0',
+                                'a pause serialized before spawn must make revive fail')
+            self.assertFalse(launch_log.exists(), 'watchdog must not spawn after operator pause')
+            self.assertEqual((state / 'loop.halt').read_text(), 'operator pause',
+                             'the operator pause must remain authoritative')
+
+    def test_revive_spawns_once_when_no_pause_exists(self):
+        watch = self.read('burn-watch.sh')
+        start = watch.index('revive() {')
+        end = watch.index('\n}', start) + 2
+        revive = watch[start:end]
+        with tempfile.TemporaryDirectory(prefix='ck-revive-ok-', dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            state = project / '.codingkeeper'
+            state.mkdir(parents=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            launch_log = root / 'launch.log'
+            nohup = fake_bin / 'nohup'
+            nohup.write_text('#!/bin/bash\nprintf "launched\\n" >> "$CK_TEST_LAUNCH_LOG"\n')
+            nohup.chmod(0o755)
+            body = (
+                'LOG="$CK_TEST_LOG"; WATCH_DIR="$CK_TEST_ROOT"; export LOG WATCH_DIR\n'
+                'watch_window_open() { return 0; }\n' + revive + '\n'
+                'revive "$1" || exit 1\n')
+            result = subprocess.run(
+                ['/bin/bash', '-c', body, 'revive-test', str(project)],
+                cwd=project, capture_output=True, text=True,
+                env={**os.environ, 'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'],
+                     'CK_TEST_ROOT': str(REPO), 'CK_TEST_LOG': str(root / 'watch.log'),
+                     'CK_TEST_LAUNCH_LOG': str(launch_log)}, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deadline = time.monotonic() + 2
+            while not launch_log.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(launch_log.read_text().splitlines(), ['launched'])
 
     def test_quality_trend_alert_points_at_the_real_log(self):
         # 独立审查: quality-trend 行住在 codexc-watch.log (~/.codingkeeper/

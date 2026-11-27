@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline startup, ownership and configuration regressions; no real provider calls."""
-import json, os, pathlib, shlex, subprocess, tempfile, unittest
+import json, os, pathlib, shlex, subprocess, sys, tempfile, time, unittest
 from fixture_processes import wait_watchers_exited
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = pathlib.Path(os.environ.get('CODEXC_TEST_SOURCE', ROOT / 'codexc')).read_text()
@@ -36,6 +36,13 @@ class StartupTests(unittest.TestCase):
         self.mock('codexc-loop','touch "'+str(self.p/'loop-started')+'"\n')
         r=self.entry(['loop','--no-loop'],CODEXC_AUTO_YES='0')
         self.assertEqual(r.returncode,0,r.stderr); self.assertFalse((self.p/'loop-started').exists())
+    def test_night_takeover_is_opt_in(self):
+        marker = self.p / 'night-started'
+        self.mock('python3', 'case "$1" in *ck-night-loop.py) touch ' + shlex.quote(str(marker)) + '; exit 0;; esac\nexec ' + shlex.quote(sys.executable) + ' "$@"\n')
+        r = self.entry([], CODEXC_AUTO_YES='0')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        time.sleep(.1)
+        self.assertFalse(marker.exists())
     def test_codex_alias_not_forwarded_as_argument(self):
         r=self.entry(['codex','--model','test'],CODEXC_AUTO_YES='0')
         self.assertEqual(r.returncode,0,r.stderr); self.assertEqual((self.p/'args').read_text().splitlines(),['--model','test'])
@@ -117,7 +124,7 @@ class StartupTests(unittest.TestCase):
         env.pop('TMPDIR',None)
         marker=self.p/'started'
         inherited=self.p/'client-env'
-        self.mock('codex','pwd -P > '+shlex.quote(str(marker))+'\nprintf "WORKER_STARTED\\n"\nprintf "%s\\n" "$CODEXC_NOTIFY" "$CODEXC_REVIEW_CMD" "$PI_DIR" "$CODEXC_NIGHT_IDLE" "$CODEXC_NIGHT_WINDOW" "$CODEXC_NIGHT_TZ" "$CODEXC_REVIEW_PARSE_RETRIES" > '+shlex.quote(str(inherited))+'\nexec sleep 60\n')
+        self.mock('codex','pwd -P > '+shlex.quote(str(marker))+'\nprintf "WORKER_STARTED\\n"\nprintf "%s\\n" "$CODEXC_NOTIFY" "$CODEXC_REVIEW_CMD" "$PI_DIR" "$CODEXC_NIGHT_IDLE" "$CODEXC_NIGHT_WINDOW" "$CODEXC_NIGHT_TZ" "$CODEXC_REVIEW_PARSE_RETRIES" "$CODEXC_FUEL_RECHECK" "$CODEXC_SOURCE_RECHECK" > '+shlex.quote(str(inherited))+'\nexec sleep 60\n')
         project=self.p/"project '空 格;$(touch OWNED)"; project.mkdir()
         def tmux(*args):
             return subprocess.run([str(self.p/'bin/tmux'),*args],env=env,text=True,capture_output=True,timeout=10)
@@ -128,7 +135,7 @@ class StartupTests(unittest.TestCase):
         self.addCleanup(lambda: tmux('kill-server'))
         r=tmux('-f','/dev/null','new-session','-d','-s','unrelated','sleep 60')
         self.assertEqual(r.returncode,0,r.stderr)
-        env.update(CODEXC_NOTIFY='0', CODEXC_REVIEW_CMD='review --specific', PI_DIR=str(self.p/'client-pi'), CODEXC_NIGHT_IDLE='723', CODEXC_NIGHT_WINDOW='01:00-07:00', CODEXC_NIGHT_TZ='Asia/Tokyo', CODEXC_REVIEW_PARSE_RETRIES='3')
+        env.update(CODEXC_NOTIFY='0', CODEXC_REVIEW_CMD='review --specific', PI_DIR=str(self.p/'client-pi'), CODEXC_NIGHT_IDLE='723', CODEXC_NIGHT_WINDOW='01:00-07:00', CODEXC_NIGHT_TZ='Asia/Tokyo', CODEXC_REVIEW_PARSE_RETRIES='3', CODEXC_FUEL_RECHECK='19', CODEXC_SOURCE_RECHECK='17')
         master, slave=pty.openpty()
         child=subprocess.Popen([str(ROOT/'codexc'),'-n','startup-audit'],cwd=project,env=env,
                                stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
@@ -140,7 +147,7 @@ class StartupTests(unittest.TestCase):
             self.assertTrue(marker.exists(),tmux('capture-pane','-p','-t','=startup-audit:').stdout)
             self.assertEqual(marker.read_text().strip(),str(project))
             self.assertFalse((project/'OWNED').exists())
-            self.assertEqual(inherited.read_text().splitlines(),['0','review --specific',str(self.p/'client-pi'),'723','01:00-07:00','Asia/Tokyo','3'])
+            self.assertEqual(inherited.read_text().splitlines(),['0','review --specific',str(self.p/'client-pi'),'723','01:00-07:00','Asia/Tokyo','3','19','17'])
             r=tmux('show-option','-p','-v','-t','=startup-audit:','@codexc_tool'); self.assertEqual(r.stdout.strip(),'codex', r.stderr + tmux('list-panes','-a','-F','#{pane_id} #{pane_current_command} #{@codexc_tool}').stdout + tmux('capture-pane','-p','-t','=startup-audit:').stdout)
             self.assertEqual(tmux('show-option','-p','-v','-t','=unrelated:','@codexc_tool').stdout.strip(),'')
         finally:

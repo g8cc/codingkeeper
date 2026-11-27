@@ -9,6 +9,8 @@
 #   ck zcode [args]       同 zcodec: 裸=唤起 ZCode 应用, run=无人值守 runner
 #   ck dsh [args]         同 dshc: run=无人值守 runner, 其余见 dshc 说明
 #   ck status             跨项目总览
+#   ck pause [reason]     与验收事务串行地暂停当前项目
+#   ck resume             与验收事务串行地复燃当前项目
 #   ck fuel [tool]        燃料表
 #   ck init [tool]        项目脚手架
 #   ck leaves [args]      离线审计叶子队列 (--registry 查看全部登记项目)
@@ -37,6 +39,12 @@ case "${1:-help}" in
         shift; exec "$REPO/dshc" "$@" ;;     # 语义单点在 dshc: 裸=说明, run=自动
     status)
         shift; exec "$REPO/codexc-headless" status "$@" ;;
+    pause)
+        shift; reason="operator pause"; [ "$#" -eq 0 ] || reason="$*"
+        exec python3 "$REPO/ck-leaf.py" pause "$reason" ;;
+    resume)
+        shift; [ "$#" -eq 0 ] || { echo "ck resume: takes no arguments" >&2; exit 2; }
+        exec python3 "$REPO/ck-leaf.py" resume ;;
     leaves)
         shift; exec python3 "$REPO/ck-leaves.py" "$@" ;;
     prompts)
@@ -58,11 +66,11 @@ case "${1:-help}" in
         case "${2:-codex}" in claude) TOOL=claude ;; *) TOOL=codex ;; esac
         exec env CODEXC_TOOL="$TOOL" "$REPO/codexc-loop" init ;;
     --help|-h|help)
-        sed -n '3,20p' "$0" | sed -E 's/^# ?//'
+        awk 'NR < 3 { next } /^set -u$/ { exit } { sub(/^# ?/, ""); print }' "$0"
         ;;
     *)
         echo "ck: unknown command '${1:-}'" >&2
-        echo "用法: ck codex|claude|pi|opencode|zcode|dsh|status|fuel|init" >&2
+        echo "用法: ck codex|claude|pi|opencode|zcode|dsh|status|pause|resume|fuel|init" >&2
         exit 1
         ;;
 esac

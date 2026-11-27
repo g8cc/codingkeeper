@@ -168,14 +168,50 @@ disk_watch() {  # HOME 所在卷可用 GiB 低于阈值 → 每日告警一次 (
 }
 
 rotate_log() {  # $1=文件 $2=保留行数 — >1MB 或 >2000 行时归档旧内容 (gz, 90 天)
-    local f="$1" keep="$2" total old
+    local f="$1" keep="$2" total old ext base archive_glob size active_tmp payload_tmp="" archive archive_tmp archive_all
     [ -f "$f" ] || return 0
     total=$($GREP -c . "$f" 2>/dev/null); total=${total:-0}
-    [ "$(stat -f '%z' "$f" 2>/dev/null || echo 0)" -lt 1048576 ] && [ "$total" -le 2000 ] && return 0
-    old=$((total - keep)); [ "$old" -le 0 ] && return 0
-    head -n "$old" "$f" | gzip >> "${f%.txt}-$(date +%Y%m).txt.gz"
-    tail -n "$keep" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-    find "$(dirname "$f")" -name "$(basename "${f%.txt}")-*.txt.gz" -mtime +90 -delete 2>/dev/null
+    size=$(stat -f '%z' "$f" 2>/dev/null || echo 0)
+    [ "$size" -lt 1048576 ] && [ "$total" -le 2000 ] && return 0
+    old=$((total - keep)); archive_all=0
+    if [ "$old" -le 0 ]; then
+        # A size-triggered rotation must still make progress when the file has
+        # fewer than the configured number of lines (including one giant line).
+        # Archive the complete file and start a fresh bounded active log.
+        archive_all=1
+    else
+        archive_all=0
+    fi
+    case "$f" in
+        *.*) ext=".${f##*.}"; base="${f%$ext}" ;;
+        *) ext=""; base="$f" ;;
+    esac
+    archive="${base}-$(date +%Y%m)${ext}.gz"
+    active_tmp="$(mktemp "$f.rotate.XXXXXX")" || return 1
+    if [ "$archive_all" = 1 ]; then
+        : > "$active_tmp" || { rm -f "$active_tmp"; return 1; }
+    else
+        payload_tmp="$(mktemp "$f.archive.XXXXXX")" || { rm -f "$active_tmp"; return 1; }
+        if ! head -n "$old" "$f" > "$payload_tmp" || ! tail -n "$keep" "$f" > "$active_tmp"; then
+            rm -f "$payload_tmp" "$active_tmp"
+            return 1
+        fi
+    fi
+    archive_tmp="$(mktemp "$archive.tmp.XXXXXX")" || { rm -f "$payload_tmp" "$active_tmp"; return 1; }
+    if [ -f "$archive" ] && ! cat "$archive" > "$archive_tmp"; then
+        rm -f "$archive_tmp" "$payload_tmp" "$active_tmp"
+        return 1
+    fi
+    if [ "$archive_all" = 1 ]; then
+        gzip < "$f" >> "$archive_tmp" || { rm -f "$archive_tmp" "$active_tmp"; return 1; }
+    else
+        gzip < "$payload_tmp" >> "$archive_tmp" || { rm -f "$archive_tmp" "$payload_tmp" "$active_tmp"; return 1; }
+    fi
+    mv -f "$archive_tmp" "$archive" || { rm -f "$archive_tmp" "$payload_tmp" "$active_tmp"; return 1; }
+    rm -f "$payload_tmp"
+    mv -f "$active_tmp" "$f" || { rm -f "$active_tmp"; return 1; }
+    archive_glob="$(basename "$base")-*${ext}.gz"
+    find "$(dirname "$f")" -name "$archive_glob" -mtime +90 -delete 2>/dev/null
 }
 
 alert() {  # $1=proj $2=text — 同因当日去重 (动态变量, bash 3.2 兼容)
@@ -248,14 +284,9 @@ revive() {  # $1=proj — 有界、保留 halt 的 nohup 复燃 (注册表驱动
     [ -d "$d" ] || return 1
     ( cd "$d" || exit 1
       CODEXC_ACTIVE_WINDOW="$CODEXC_ACTIVE_WINDOW" CODEXC_ACTIVE_TZ="$CODEXC_ACTIVE_TZ" \
-      CODEXC_REVIEW_CMD="$d/.codingkeeper/review-leaf.sh" python3 - "$LOG" <<'PYREVIVE'
-import subprocess, sys
-with open(sys.argv[1], 'ab') as output:
-    subprocess.Popen(['nohup', 'zcodec', 'run'], stdin=subprocess.DEVNULL,
-                     stdout=output, stderr=subprocess.STDOUT,
-                     close_fds=True, start_new_session=True)
-PYREVIVE
-    )
+      CODEXC_REVIEW_CMD="$d/.codingkeeper/review-leaf.sh" \
+      python3 "$WATCH_DIR/ck-leaf.py" spawn-if-unhalted "$LOG" >/dev/null 2>&1
+    ) || return 1
 }
 
 # 探测会话自动清理: 看门狗的健康探测 (replyOK) 会在 zcode db 留会话行,
@@ -295,27 +326,37 @@ cleanup_probe_sessions() {
 }
 
 revive_parked() {
-    local project="$1" halt="$1/.codingkeeper/loop.halt" backup="$1/.codingkeeper/.watchdog-halt.$$" rc
+    local project="$1" halt="$1/.codingkeeper/loop.halt" token="${2:-}" halt_b64 result rc
     # Do not consume a project pause until its window is open and its runner is gone.
     watch_window_open || return 125
     proj_alive "$project" && return 1
-    mv "$halt" "$backup" || return 1
+    [ -e "$halt" ] || return 1
+    # The caller snapshots identity before classifying the reason. A changed or
+    # replaced halt must not be consumed as the park that patrol observed.
+    if [ -z "$token" ]; then
+        token="$(cd "$project" && python3 "$WATCH_DIR/ck-leaf.py" halt-signature 2>/dev/null)" || return 1
+    fi
+    case "$token" in ''|missing) return 1 ;; esac
+    halt_b64="$(cd "$project" && python3 "$WATCH_DIR/ck-leaf.py" halt-read-b64 2>/dev/null)" || return 1
+    result="$(cd "$project" && python3 "$WATCH_DIR/ck-leaf.py" resume-if-match "$token" 2>/dev/null)"
+    rc=$?
+    # resume-if-match serializes with acceptance and rechecks the exact halt
+    # identity while holding acceptance.lock. A concurrent operator pause wins.
+    [ "$rc" = 0 ] && [ "$result" = removed ] || return 1
     if revive "$project"; then
-        rm -f "$backup"
         return 0
     else
         rc=$?
-        # link publishes the original complete file only if no operator/new runner
-        # has created a different halt in the meantime.
-        ln "$backup" "$halt" 2>/dev/null || true
-        rm -f "$backup"
+        # Restore the exact original bytes through the same lock. Creation only
+        # links when absent, so a later operator halt is never overwritten.
+        (cd "$project" && python3 "$WATCH_DIR/ck-leaf.py" halt-create-b64 "$halt_b64") >/dev/null 2>&1 || true
         return "$rc"
     fi
 }
 
 patrol_once() {
     python3 "$WATCH_DIR/ck-log.py" "${CODEXC_LOG_DIR:-$HOME/.codingkeeper}" "${CODEX_HOME:-$HOME/.codex}" || return 1
-    local proj d pid alive halted reason rcount tok acc_line
+    local proj d pid alive halted reason halt_token rcount tok acc_line
     PROJ_ALIVE_CWDS=""   # 缓存按巡逻周期重置: 上周期的扫描对本周期的生死判定是陈旧数据
     FLEET_REVIVED=0       # 本巡逻已成功复燃数 — 并发闸门的增量项 (随巡逻重置)
     FLEET_ALIVE_N=""      # 活炉计数缓存随巡逻重置 (与上同因)
@@ -346,6 +387,7 @@ patrol_once() {
         fi
         halted=0; [ -f "$d/.codingkeeper/loop.halt" ] && halted=1
         if [ "$halted" = 1 ]; then
+            halt_token="$(cd "$d" && python3 "$WATCH_DIR/ck-leaf.py" halt-signature 2>/dev/null)" || halt_token=missing
             halt_reason="$(head -c 200 "$d/.codingkeeper/loop.halt" 2>/dev/null)"
             case "$halt_reason" in
                 *"model quota exhausted"*|*"provider quota error"*)
@@ -366,7 +408,7 @@ patrol_once() {
                         alert "fleet" "并发已满 ${CODEXC_FLEET_MAX} — ${proj} 配额 park 保留, 空位后自动复燃"
                         continue
                     fi
-                    if revive_parked "$d"; then
+                    if revive_parked "$d" "$halt_token"; then
                         FLEET_REVIVED=$((FLEET_REVIVED + 1))
                         echo "$(date '+%F %T') | $proj | 配额复燃#$proj#$qcount (额度重置自愈)" >> "$ALERT"
                     else
@@ -386,7 +428,7 @@ patrol_once() {
                         alert "fleet" "并发已满 ${CODEXC_FLEET_MAX} — ${proj} 审核 park 保留, 空位后自动复燃"
                         continue
                     fi
-                    if revive_parked "$d"; then
+                    if revive_parked "$d" "$halt_token"; then
                         FLEET_REVIVED=$((FLEET_REVIVED + 1))
                         echo "$(date '+%F %T') | $proj | 复燃#$proj#$rcount (审核park自愈: ${halt_reason:0:40})" >> "$ALERT"
                     else
@@ -531,7 +573,7 @@ cmd_selftest_watch() {
     rotate_log "$big" 1000
     local rn; rn=$(wc -l < "$big" | xargs)
     [ "$rn" = "1000" ] && echo "  ok: 裁剪至 1000 行" || { echo "  FAIL: 裁剪后 $rn 行"; fails=$((fails+1)); }
-    ls "${big%.txt}"-*.txt.gz >/dev/null 2>&1 && echo "  ok: 归档存在" || { echo "  FAIL: 无归档"; fails=$((fails+1)); }
+    ls "${big%.log}"-*.log.gz >/dev/null 2>&1 && echo "  ok: 归档存在" || { echo "  FAIL: 无归档"; fails=$((fails+1)); }
     echo "== proj_alive 判活 (cwd 扫描 + 物理归一回归锁) =="
     local fdir="$T/fakerun"
     mkdir -p "$fdir"
@@ -581,6 +623,7 @@ while :; do
     patrol_once 9>&- >> "$ALERT" 2>&1
     rotate_log "$ACCOUNT" 1000 9>&-
     rotate_log "$ALERT" 300 9>&-
+    rotate_log "$LOG" 1000 9>&-
     sleep 300 9>&- 10>&- 11>&- 12>&- & sleeper=$!
     wait "$sleeper"
     sleeper=""

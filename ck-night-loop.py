@@ -157,9 +157,11 @@ def main():
     parser.add_argument('owner', type=int)
     parser.add_argument('tool', choices=('codex', 'claude', 'pi', 'opencode'))
     args = parser.parse_args()
-    raw = os.environ.get('CODEXC_NIGHT_IDLE', '600')
-    if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 86400 or args.owner <= 1:
-        parser.error('CODEXC_NIGHT_IDLE must be 1..86400 seconds and owner must be a live PID')
+    raw = os.environ.get('CODEXC_NIGHT_IDLE', '0')
+    if not raw.isascii() or not raw.isdecimal() or not 0 <= int(raw) <= 86400 or args.owner <= 1:
+        parser.error('CODEXC_NIGHT_IDLE must be 0..86400 seconds and owner must be a live PID')
+    if int(raw) == 0:
+        return
     run(args.pane, args.owner, args.tool, int(raw),
         os.environ.get('CODEXC_NIGHT_WINDOW', '23:00-09:00'),
         os.environ.get('CODEXC_NIGHT_TZ', 'Asia/Singapore'))

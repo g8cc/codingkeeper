@@ -314,11 +314,16 @@ def source_revision():
     return leaf.digest(leaf.encode([head.decode().strip() if head else None, entries]))
 
 
+def rescan_interval(name, default='3600'):
+    value = os.environ.get(name, default)
+    if not re.fullmatch(r'[0-9]{1,6}', value) or int(value) > 604800:
+        raise ValueError(name + ' must be 0..604800 seconds')
+    return int(value)
+
+
 def fuel_state(exhaust=False):
-    interval = os.environ.get('CODEXC_FUEL_RECHECK', '3600')
-    if not re.fullmatch(r'[0-9]{1,6}', interval) or int(interval) > 604800:
-        raise ValueError('CODEXC_FUEL_RECHECK must be 0..604800 seconds')
-    interval = int(interval)
+    interval = rescan_interval('CODEXC_FUEL_RECHECK')
+    source_interval = rescan_interval('CODEXC_SOURCE_RECHECK', '60')
     now = int(time.time())
     marker = leaf.STATE / 'burn-exhausted.json'
     result = 'ready'
@@ -329,7 +334,8 @@ def fuel_state(exhaust=False):
         cursor = read_cursor()
         changed = cursor is not None and cursor.get('checked_catalog', cursor.get('catalog', signature)) != signature
         if exhaust:
-            leaf.atomic(marker, leaf.encode({'catalog': signature, 'checked_at': now, 'source': source_revision()}))
+            leaf.atomic(marker, leaf.encode({'catalog': signature, 'checked_at': now,
+                                             'source': source_revision(), 'source_checked_at': now}))
             result = 'waiting'
         elif marker.exists() or marker.is_symlink():
             value = json.loads(bounded(marker))
@@ -338,17 +344,27 @@ def fuel_state(exhaust=False):
             checked = value.get('checked_at', int(marker.stat().st_mtime))
             if type(checked) is not int or checked < 0:
                 raise ValueError('invalid fuel rescan timestamp')
-            same_source = value.get('source') == source_revision()
             due = interval > 0 and now - checked >= interval
             if changed:
                 # Validate the complete marker before acknowledging a new sweep.
                 leaf.atomic(leaf.STATE / 'burn-cursor.json', leaf.encode({**cursor, 'checked_catalog': signature}))
-            if value['catalog'] == signature and same_source and not due and not changed:
-                result = 'waiting'
-            else:
+            if value['catalog'] != signature or due or changed:
                 marker.unlink()
                 leaf.sync_dir(leaf.STATE)
                 result = 'renewed'
+                return
+            source_checked = value.get('source_checked_at')
+            source_due = (type(source_checked) is not int or source_checked < 0
+                          or source_interval == 0 or now - source_checked >= source_interval)
+            if source_due:
+                observed = source_revision()
+                if observed != value.get('source'):
+                    marker.unlink()
+                    leaf.sync_dir(leaf.STATE)
+                    result = 'renewed'
+                    return
+                leaf.atomic(marker, leaf.encode({**value, 'source_checked_at': now}))
+            result = 'waiting'
         elif changed:
             leaf.atomic(leaf.STATE / 'burn-cursor.json', leaf.encode({**cursor, 'checked_catalog': signature}))
             result = 'renewed'
