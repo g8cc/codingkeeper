@@ -28,6 +28,7 @@
 - [x] 复跑上次 Claude 场景 15 与 Pi 场景 14：本次通过；旧日志已清理，根因仍未确认，不做无证据的运行时修改。
 - [x] 补齐双语 README、变更记录与实际轮转/入队的共同约定回归。
 - [x] 完成两项独立只读复审；新手燃料、Swift watchdog 修复均无阻止提交项。安装源/运行副本 22/22 哈希一致，三个 launchd 作业加载参数与 plist 匹配，未重启服务。
+- [x] CI attempt 2 的 busy-pane 失败已定位为续接准备期间写入 `loop.halt` 后缺少最终停炉复查；新回归在旧实现下稳定失败，增加停炉复查后与原 busy/manual-halt 场景均通过。
 - [ ] 对最终暂存快照运行 pre-commit full，提交并推送本地领先的提交与本轮变更；检查 GitHub Actions。
 
 ## 验证记录
@@ -41,16 +42,18 @@
 | 2026-12-02 配方边界与投喂复核 | `python3 tests/product-fuel-audit.py`; `python3 tests/docs-check.py`; `git diff --check` | 收紧 guided 起点的回归先因缺少“安装配置完成后”失败，修改后 13 项通过；docs 与 diff 检查通过。新增实际 reserve/complete、显式筛选、同名项目覆盖、enqueue --prompt 内容验证。 |
 | 2026-12-02 Swift 门禁回归 | 旧实现最小复现、`tests/run-all --suite swift-gate --keep-artifacts --report /private/tmp/ck-20261202-swift-gate-report.json` | 旧实现捕获输出分别等待 4.402/4.094 秒，普通文件输出仍有计时 PID 残留；新实现 7 项通过。根因是只终止 watchdog shell，sleep 子进程仍持有输出管道。补足 TERM/INT 下子进程终止与回收，保留默认 90 秒及错误返回语义。 |
 | 2026-12-02 真实 Swift 补验 | 使用已完成编译的私有缓存运行 `tests/run-all syntax --strict-skips --keep-artifacts`，不改变默认超时 | syntax 通过，无 SKIP，退出 0，清理完成；持久报告 `~/.codingkeeper/verification/2026-12-02-newcomer-guidance-fuel/syntax-final-report.json`。 |
-| 2026-12-02 完整离线门禁 | `tests/run-all --profile full --keep-artifacts --report ~/.codingkeeper/verification/2026-12-02-newcomer-guidance-fuel/full-report.json` | 56/56 检查齐全、0 失败、退出 0、cleanup 完成；53 pass、2 pass_with_skips、1 keys inventory report。integration 5/5 全通过，Claude/Pi 上轮失败场景本轮未复现。报告状态 `passed_with_skips`；SKIP 只来自冷缓存 Swift probe 和隔离 HOME 的 2 项真实安装探针，分别由严格 syntax 及真实 HOME 部署审计补验通过。全日志保存在同目录 `full-logs/`，原始 scratch 在 `/private/tmp/ck-tests-vzk0qdx_`。 |
+| 2026-12-02 provider race 修复 full | `tests/run-all --profile full --keep-artifacts --report ~/.codingkeeper/verification/2026-12-02-newcomer-guidance-fuel/full-racefix-report.json` | 56/56 检查齐全、0 失败、退出 0、cleanup 完成；54 pass、1 pass_with_skips、1 keys inventory report。integration 5/5 与 provider-supervisor 34/34 均通过。隔离 HOME 下 watchdog-deploy 两项探针跳过；随后严格 Swift syntax 无 SKIP、真实 HOME `watchdog-deploy-audit.py -q` 32/32 无 SKIP。日志与 scratch 保存在报告引用的路径。 |
 | 2026-12-02 Swift 与文档补验 | `CK_CLANG_TEST_CACHE=<full 的 swift-cache> CK_SWIFT_TEST_CACHE=<full 的 swift-cache> tests/run-all syntax --strict-skips ...`; `tests/docs-check.py`; `tests/run-all --suite docs ...` | syntax 真实 typecheck 通过且无 SKIP，首次完整 docs 检查及最终 docs 套件均通过。模块缓存只复用编译产物，未略过 probe 或目标源码 typecheck。报告 `syntax-final-report.json`、`docs-final-report.json`。 |
 | 2026-12-02 安装与运行状态 | 原子替换 `~/.codingkeeper/bin/ck-prompts.py`；`python3 tests/watchdog-deploy-audit.py -q`；哈希比较与只读 launchctl 核对 | 仅同步此前漂移的 prompt 文件；源/运行文件 22/22 一致；真实 HOME 审计 32/32 通过、0 SKIP。三个 LaunchAgent 的加载参数均与 plist 一致，watchdog running，两个定时作业当时 not running；未重启。安装前副本 `ck-prompts.before.py`，哈希前后记录在 `runtime-before.json` / `runtime-after.json`。 |
-| 最终提交、远端 CI | 待运行 | 提交钩子和 GitHub Actions 结果待填；未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。历史 11-28 集成失败本轮未复现，但原报告已丢失，根因仍未知。 |
+| 2026-12-02 provider handoff 竞争回归 | 旧实现：`python3 tests/provider-supervisor-audit.py ProviderSupervisorTests.test_manual_halt_during_resume_preparation_cancels_handoff`；新实现：同命令及 busy-pane 场景 | 旧实现失败：OpenCode 原 CLI 在 API 准备挂起时用户创建 `loop.halt`，准备结束后仍被停止并启动续接 CLI。新实现最终停止检查重新读取 `loop.halt`；新回归与原 busy/manual-halt 场景及 34 项 provider-supervisor 审计全部通过。 |
+| 2026-12-02 安装副本同步与补验 | 原子替换 `~/.codingkeeper/bin/ck-tool-supervisor.py`；`python3 tests/watchdog-deploy-audit.py -q`; `CK_CLANG_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/clang-cache CK_SWIFT_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/swift-cache tests/run-all syntax --strict-skips ...` | 安装前备份 `ck-tool-supervisor.py.before-2026-12-02-provider-racefix`；源码与运行副本 SHA-256 一致；32/32 真实 HOME 部署审计通过，无 SKIP；Swift syntax 严格补验通过，无 SKIP。未重启服务。 |
+| 最终提交、远端 CI | 提交钩子与新提交 CI 待运行 | 远端 run `46834382906` attempt 4 在旧提交 `ba57aa4` 上 full 成功；attempt 1 的 OpenCode handoff 超时未复现，但原失败日志不足以确认根因。本次修复的提交钩子和新提交 CI 尚待通过。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
 
 ## 复审与安装核对
 
 - 独立只读复审确认共享约定覆盖 `show`、实际轮转、显式筛选、项目覆盖和入队，通用/领域/自定义来源均不能绕过；两条上手方向职责分开，数量和阈值一致。
 - Swift 门禁独立复审无必须修改项；Bash 3.2.57 语法与 7 项回归均通过。真实 Swift 补验也已通过。
-- 本机 `ck prompts show guided-onboarding` 已看到同步后的新内容；22 个运行文件现已全部与源码一致。三个 launchd 已加载参数均与安装 plist 匹配；watchdog 正在运行，daily 与 alive 为定时作业的非运行状态。本轮仅只读核查，未重启。
+- 本机 `ck prompts show guided-onboarding` 已看到同步后的新内容；燃料副本与 supervisor 运行副本已原子同步，运行审计通过。三个 launchd 已加载参数均与安装 plist 匹配；watchdog 正在运行，daily 与 alive 为定时作业的非运行状态。本轮未重启服务。
 - 前轮审计修复已在本地提交 `22bc2bd`，本轮验收后随新提交一并推送；旧远端 CI 不能代表该提交已验收。
 
 ## 交接与未解决项

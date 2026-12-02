@@ -375,7 +375,8 @@ def supervise(tool, pane, owner, command):
                 continue
             if not pane_ready(expected) or read_state(path) != event or select.select([0] if input_open else [], [], [], 0)[0]:
                 continue
-            if requested_stop[0] or module.snapshot(tool, cwd=expected['project'], argv=original_command).get('fingerprint') != updated:
+            if (requested_stop[0] or Path('.codingkeeper/loop.halt').exists()
+                    or module.snapshot(tool, cwd=expected['project'], argv=original_command).get('fingerprint') != updated):
                 continue
             emit('检测到 provider 配置已更新，正在恢复原会话…')
             control['phase'] = 'restarting'

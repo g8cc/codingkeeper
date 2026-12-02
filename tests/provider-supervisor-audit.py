@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from fixture_processes import live_processes, wait_watchers_exited
@@ -118,6 +119,7 @@ while True:time.sleep(.05)
 ''')
         code = r'''#!PYTHON
 import json,os,signal,sqlite3,subprocess,sys,time
+from contextlib import closing
 from pathlib import Path
 w=Path(os.environ['AUDIT_WORLD'])
 def record(row):
@@ -132,9 +134,13 @@ if len(sys.argv)>1 and sys.argv[1]=='api':
  if 'session.switchModel' in sys.argv:
   sid=sys.argv[sys.argv.index('--param')+1].split('=',1)[1]
   model=json.loads(sys.argv[sys.argv.index('--data')+1])['model']
+  if os.environ.get('AUDIT_BLOCK_MODEL_SWITCH') == '1':
+   marker=w/'model-switch-entered'; marker.touch()
+   deadline=time.monotonic()+5
+   while not (w/'model-switch-release').exists() and time.monotonic()<deadline: time.sleep(.01)
   directory=Path(os.environ.get('OPENCODE_DATA_DIR') or str(Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'opencode'))
   if not os.environ.get('AUDIT_API_NO_WRITE'):
-   with sqlite3.connect(directory/'opencode.db') as db:
+   with closing(sqlite3.connect(directory/'opencode.db')) as db, db:
     db.execute('UPDATE session_v2 SET model=? WHERE id=?',(json.dumps(model),sid))
   record({'kind':'model-switch','session':sid,'model':model})
   sys.exit(0)
@@ -236,7 +242,7 @@ while True:
         else:
             path = self.opencode_directory() / 'opencode.db'
             path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute('CREATE TABLE IF NOT EXISTS session_v2 (id TEXT,directory TEXT,time_updated INTEGER,model TEXT)')
                 conn.execute('CREATE TABLE IF NOT EXISTS session_message (session_id TEXT,type TEXT,seq INTEGER,data TEXT)')
                 conn.execute('INSERT INTO session_v2 VALUES (?,?,?,?)',
@@ -380,6 +386,18 @@ while True:
         self.unchanged()
         halt.unlink()
         self.wait_for(lambda: len(self.starts()) == 2, 'idle authorized pane did not resume after manual hold cleared')
+
+    def test_manual_halt_during_resume_preparation_cancels_handoff(self):
+        self.environment['AUDIT_BLOCK_MODEL_SWITCH'] = '1'
+        self.start('opencode')
+        self.event()
+        self.configure('opencode', 'new')
+        entered = self.world / 'model-switch-entered'
+        self.wait_for(entered.exists, 'resume preparation did not reach the controlled pause')
+        (self.project / '.codingkeeper/loop.halt').write_text('manual stop')
+        (self.world / 'model-switch-release').touch()
+        time.sleep(1)
+        self.unchanged()
 
     def test_wrong_owner_generation_and_cross_project_are_rejected(self):
         self.start()
@@ -556,7 +574,7 @@ while True:
         else:
             row = {'finish': 'stop', 'content': [{'type': 'text', 'text': 'recovered task completed'}]} if clean else {
                 'error': {'message': 'usage limit exhausted'}}
-            with sqlite3.connect(self.opencode_directory() / 'opencode.db') as conn:
+            with closing(sqlite3.connect(self.opencode_directory() / 'opencode.db')) as conn, conn:
                 conn.execute('INSERT INTO session_message VALUES (?,?,?,?)',
                              (SESSION, 'assistant', 2 if clean else 1, json.dumps(row)))
             return
