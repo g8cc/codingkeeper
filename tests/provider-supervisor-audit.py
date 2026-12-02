@@ -581,7 +581,7 @@ while True:
         with Path(self.session_source).open('a') as output:
             output.write(json.dumps(row) + '\n')
 
-    def exercise_private_tmux(self, tool, alternate_home=False, loop_wait=False):
+    def exercise_private_tmux(self, tool, alternate_home=False, loop_wait=False, watermark_race=False):
         real_tmux = shutil.which('tmux')
         if not real_tmux:
             self.skipTest('tmux unavailable')
@@ -623,6 +623,29 @@ while True:
                              'private watcher processes survived tmux shutdown')
         self.addCleanup(wait_watchers)
         self.addCleanup(lambda: tmux('kill-server'))
+        watermark_entered = self.world / 'rollout-watermark-entered'
+        watermark_release = self.world / 'rollout-watermark-release'
+        if watermark_race:
+            real_stat = shutil.which('stat')
+            self.assertTrue(real_stat, 'stat is required for the watermark race fixture')
+            self.environment['AUDIT_ROLLOUT_STAT_PATH'] = self.session_source
+            self.environment['AUDIT_ROLLOUT_STAT_ENTERED'] = str(watermark_entered)
+            self.environment['AUDIT_ROLLOUT_STAT_RELEASE'] = str(watermark_release)
+            stat_wrapper = self.bin / 'stat'
+            stat_wrapper.write_text(
+                f'#!{sys.executable}\n'
+                'import os,sys,time\n'
+                'from pathlib import Path\n'
+                'args=sys.argv[1:]\n'
+                'if (len(args)==3 and args[:2]==["-f","%z"] and\n'
+                '        args[2]==os.environ.get("AUDIT_ROLLOUT_STAT_PATH")):\n'
+                '    Path(os.environ["AUDIT_ROLLOUT_STAT_ENTERED"]).touch()\n'
+                '    deadline=time.monotonic()+15\n'
+                '    while (not Path(os.environ["AUDIT_ROLLOUT_STAT_RELEASE"]).exists() and\n'
+                '           time.monotonic()<deadline):\n'
+                '        time.sleep(.005)\n'
+                f'os.execv({real_stat!r}, [{real_stat!r}, *args])\n')
+            stat_wrapper.chmod(0o755)
         bootstrap = tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'anchor', 'sleep 60')
         self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr)
         master, slave = pty.openpty()
@@ -632,6 +655,7 @@ while True:
                                         env=self.environment, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True)
         os.close(slave)
+        pane = ''
         try:
             self.wait_for(lambda: len(self.starts()) == 1, 'codexc did not start its private fake ' + tool)
             pane = tmux('display-message', '-p', '-t', '=provider-audit:', '#{pane_id}').stdout.strip()
@@ -639,13 +663,31 @@ while True:
             self.assertTrue(pane.startswith('%'), pane)
             watchlog = self.world / 'logs/codexc-watch.log'
             armed = 'main rollout' if tool == 'codex' else 'watcher armed'
-            self.wait_for(lambda: watchlog.exists() and armed in watchlog.read_text(),
-                          'real watcher did not bind its main ' + tool + ' session')
+            if watermark_race:
+                self.wait_for(watermark_entered.exists,
+                              'Codex watcher did not reach the initial rollout watermark')
+                ready = lambda: watchlog.exists() and armed in watchlog.read_text()
+                if ready():
+                    # Before the fix, readiness was logged before the watermark.
+                    # Append inside that window so the old ordering misses it.
+                    self.configure(tool, 'new')
+                    self.append_terminal(tool)
+                    watermark_release.touch()
+                else:
+                    # After the fix, publish readiness only after the watermark.
+                    watermark_release.touch()
+                    self.wait_for(ready, 'Codex watcher did not publish post-watermark readiness')
+                    self.configure(tool, 'new')
+                    self.append_terminal(tool)
+            else:
+                self.wait_for(lambda: watchlog.exists() and armed in watchlog.read_text(),
+                              'real watcher did not bind its main ' + tool + ' session')
             if loop_wait:
                 self.wait_for(lambda: 'task fed:' in watchlog.read_text(), 'delivery loop did not feed its queued task')
-            else:
+            elif not watermark_race:
                 self.configure(tool, 'new')
-            self.append_terminal(tool)
+            if not watermark_race:
+                self.append_terminal(tool)
             if loop_wait:
                 state_path = self.project / '.codingkeeper/status.json'
                 def waiting_status():
@@ -680,6 +722,16 @@ while True:
                           'restored ' + tool + ' completion was not confirmed in the same user pane', timeout=10)
         except AssertionError as error:
             screen = tmux('capture-pane', '-p', '-t', '=provider-audit:')
+            watcher_log = self.world / 'logs/codexc-watch.log'
+            diagnostic = []
+            pane_number = pane[1:] if pane.startswith('%') else pane
+            for label, path in (('watcher', watcher_log),
+                                ('provider event', self.project / ('.codingkeeper/provider-' + pane_number + '.json')),
+                                ('supervisor control', self.project / ('.codingkeeper/provider-supervisor-' + pane_number + '.json'))):
+                diagnostic.append(label + '=' + (path.read_text(errors='replace') if path.exists() else '<missing>'))
+            rollout = Path(self.session_source) if tool == 'codex' and self.session_source else None
+            if rollout and rollout.exists():
+                diagnostic.append('rollout tail=' + '\n'.join(rollout.read_text(errors='replace').splitlines()[-5:]))
             output = b''
             while select.select([master], [], [], 0)[0]:
                 try:
@@ -690,8 +742,10 @@ while True:
                     break
                 output += part
             raise AssertionError(str(error) + '\ntmux=' + screen.stdout + screen.stderr +
-                                 '\nclient=' + output.decode('utf-8', 'replace')) from error
+                                 '\nclient=' + output.decode('utf-8', 'replace') +
+                                 '\n' + '\n'.join(diagnostic)) from error
         finally:
+            watermark_release.touch()
             tmux('kill-server')
             os.close(master)
             if self.process.poll() is None:
@@ -704,7 +758,7 @@ while True:
             wait_watchers()
 
     def test_private_codex_watcher_handoff_and_recovery_confirmation(self):
-        self.exercise_private_tmux('codex')
+        self.exercise_private_tmux('codex', watermark_race=True)
 
     def test_private_claude_watcher_handoff_and_recovery_confirmation(self):
         self.exercise_private_tmux('claude')

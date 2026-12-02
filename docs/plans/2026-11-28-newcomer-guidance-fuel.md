@@ -29,7 +29,8 @@
 - [x] 补齐双语 README、变更记录与实际轮转/入队的共同约定回归。
 - [x] 完成两项独立只读复审；新手燃料、Swift watchdog 修复均无阻止提交项。安装源/运行副本 22/22 哈希一致，三个 launchd 作业加载参数与 plist 匹配，未重启服务。
 - [x] CI attempt 2 的 busy-pane 失败已定位为续接准备期间写入 `loop.halt` 后缺少最终停炉复查；新回归在旧实现下稳定失败，增加停炉复查后与原 busy/manual-halt 场景均通过。
-- [ ] 对最终暂存快照运行 pre-commit full，提交并推送本地领先的提交与本轮变更；检查 GitHub Actions。
+- [x] 提交 `06df19c` 的远端 CI 发现 Codex watcher 回归等待第二个 CLI 启动超时。补充 artifact 后定位并用闸门稳定复现 rollout 文件事件水位竞争：ready 日志先发布，随后 `stat` 将尚未处理的新事件计入历史水位。将水位采样移到 ready 发布前，旧顺序回归失败，新顺序连续 5 次通过；provider-supervisor 34 项通过。
+- [ ] 对最终暂存快照运行 pre-commit full，提交并推送水位竞争修复；检查该新 SHA 对应的 GitHub Actions。
 
 ## 验证记录
 
@@ -47,14 +48,15 @@
 | 2026-12-02 安装与运行状态 | 原子替换 `~/.codingkeeper/bin/ck-prompts.py`；`python3 tests/watchdog-deploy-audit.py -q`；哈希比较与只读 launchctl 核对 | 仅同步此前漂移的 prompt 文件；源/运行文件 22/22 一致；真实 HOME 审计 32/32 通过、0 SKIP。三个 LaunchAgent 的加载参数均与 plist 一致，watchdog running，两个定时作业当时 not running；未重启。安装前副本 `ck-prompts.before.py`，哈希前后记录在 `runtime-before.json` / `runtime-after.json`。 |
 | 2026-12-02 provider handoff 竞争回归 | 旧实现：`python3 tests/provider-supervisor-audit.py ProviderSupervisorTests.test_manual_halt_during_resume_preparation_cancels_handoff`；新实现：同命令及 busy-pane 场景 | 旧实现失败：OpenCode 原 CLI 在 API 准备挂起时用户创建 `loop.halt`，准备结束后仍被停止并启动续接 CLI。新实现最终停止检查重新读取 `loop.halt`；新回归与原 busy/manual-halt 场景及 34 项 provider-supervisor 审计全部通过。 |
 | 2026-12-02 安装副本同步与补验 | 原子替换 `~/.codingkeeper/bin/ck-tool-supervisor.py`；`python3 tests/watchdog-deploy-audit.py -q`; `CK_CLANG_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/clang-cache CK_SWIFT_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/swift-cache tests/run-all syntax --strict-skips ...` | 安装前备份 `ck-tool-supervisor.py.before-2026-12-02-provider-racefix`；源码与运行副本 SHA-256 一致；32/32 真实 HOME 部署审计通过，无 SKIP；Swift syntax 严格补验通过，无 SKIP。未重启服务。 |
-| 最终提交、远端 CI | 提交钩子与新提交 CI 待运行 | 远端 run `46834382906` attempt 4 在旧提交 `ba57aa4` 上 full 成功；attempt 1 的 OpenCode handoff 超时未复现，但原失败日志不足以确认根因。本次修复的提交钩子和新提交 CI 尚待通过。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
+| 2026-12-02 首次推送及远端 CI | commit `06df19c7a1fe559dc853300f0c0a9acba8a1d845`; run `46859801612` | run 失败，仅 `audit provider-supervisor` 中 `test_private_codex_watcher_handoff_and_recovery_confirmation` 未在 12 秒内观察到续接 CLI 启动；其余 audit、四工具 integration、headless、fault injection、conformance 与 docs 检查通过。artifact 在 `/private/tmp/codingkeeper-ci-46859801612/`。检查后用闸门把测试事件插入 `main rollout` 与 `stat` 水位采样之间，旧实现稳定漏掉事件；采样先于 ready 日志后，同一测试连续 5/5 通过。 |
+| 最终提交、远端 CI | 水位竞争修复待提交 | 当前 full 与对应新 SHA 的 GitHub Actions 尚待验收。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
 
 ## 复审与安装核对
 
 - 独立只读复审确认共享约定覆盖 `show`、实际轮转、显式筛选、项目覆盖和入队，通用/领域/自定义来源均不能绕过；两条上手方向职责分开，数量和阈值一致。
 - Swift 门禁独立复审无必须修改项；Bash 3.2.57 语法与 7 项回归均通过。真实 Swift 补验也已通过。
 - 本机 `ck prompts show guided-onboarding` 已看到同步后的新内容；燃料副本与 supervisor 运行副本已原子同步，运行审计通过。三个 launchd 已加载参数均与安装 plist 匹配；watchdog 正在运行，daily 与 alive 为定时作业的非运行状态。本轮未重启服务。
-- 前轮审计修复已在本地提交 `22bc2bd`，本轮验收后随新提交一并推送；旧远端 CI 不能代表该提交已验收。
+- 前轮审计修复已包含在 `ba57aa4` 及其后续 `06df19c`；`06df19c` 的 CI 暴露了独立 Codex watcher 水位竞争，已加入确定性回归并完成本机 provider-supervisor 复验，等待最终提交与 CI。
 
 ## 交接与未解决项
 

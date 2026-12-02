@@ -524,8 +524,10 @@ watch_and_run() {
         sleep "$CODEXC_POLL"
     done
     sess_file="$rollout"
-    echo "$(date '+%F %T') watcher: pane $pane main rollout $sess_file" >> "$WATCHLOG"
     sess_off="$(stat -f '%z' "$sess_file" 2>/dev/null || echo 0)"   # skip history
+    # Publish readiness only after the history watermark is established. A
+    # concurrent new event must not be mistaken for pre-existing history.
+    echo "$(date '+%F %T') watcher: pane $pane main rollout $sess_file" >> "$WATCHLOG"
 
     # 中途接入 (attach 换挂/恢复): rollout 尾部若存在未配对的 task_started,
     # 说明回合已在跑 — 起点取 started_at, 任务文本取最近的 UserMessage。
