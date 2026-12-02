@@ -40,7 +40,7 @@ class PromptsAudit(unittest.TestCase):
 
     def test_rotation_covers_all_recipes_and_survives_restarts(self):
         names = [line.split('\t')[0] for line in self.cli('prompts', 'list').stdout.splitlines()]
-        self.assertEqual(len(names), 44)
+        self.assertEqual(len(names), 45)
         chosen = [json.loads(self.cli('prompts', 'next').stdout)['id'] for _ in names]
         self.assertEqual(chosen, names)
         self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['id'], names[0])
@@ -49,11 +49,11 @@ class PromptsAudit(unittest.TestCase):
         first = json.loads(self.cli('prompts', 'next').stdout)
         (self.world / 'recipe.md').write_text('检查恢复幂等性；先复现再修复。\n')
         self.cli('prompts', 'add', 'recovery', '--file', 'recipe.md')
-        outputs = [json.loads(self.cli('prompts', 'next').stdout) for _ in range(45)]
+        outputs = [json.loads(self.cli('prompts', 'next').stdout) for _ in range(46)]
         self.assertEqual(outputs[0]['id'], 'correctness')
         self.assertTrue(any(x['id'] == 'recovery' and '恢复幂等性' in x['prompt'] for x in outputs))
-        self.assertEqual(first['count'], 44)
-        self.assertTrue(all(x['count'] == 45 for x in outputs))
+        self.assertEqual(first['count'], 45)
+        self.assertTrue(all(x['count'] == 46 for x in outputs))
 
     def test_invalid_fuel_and_cursor_fail_without_destroying_existing_data(self):
         self.cli('prompts', 'next')
@@ -223,7 +223,7 @@ run_runner
         (self.state / 'queue.md').write_text('## ready\n')
         self.cli('prompts', 'enable', 'retrieval')
         # Legacy cursors can resume at a domain recipe; no selection override.
-        (self.state / 'burn-cursor.json').write_text('{"next":44}')
+        (self.state / 'burn-cursor.json').write_text('{"next":45}')
         source = (ROOT / 'codexc-headless').read_text().rsplit('\ncase "${1:-}" in', 1)[0]
         body = r'''
 register_project() { :; }
@@ -245,7 +245,7 @@ run_runner
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.world / 'selected').read_text().splitlines(),
                          ['rag-ingestion', 'rag-relevance', 'rag-citations', 'rag-access', 'rag-freshness', 'correctness'])
-        self.assertEqual((self.world / 'limits').read_text().splitlines(), ['98'] * 6)
+        self.assertEqual((self.world / 'limits').read_text().splitlines(), ['100'] * 6)
         self.assertIn('CodingKeeper 燃料: correctness', (self.world / 'last-prompt').read_text())
         self.assertFalse((self.state / 'journal').exists())
 

@@ -226,7 +226,7 @@ ZCode 的窗口不改变 `codexc-daily`（该入口仅负责 Codex）的调度�
 
 ## 工程燃料与受管进程
 
-ck prompts list/show/add 管理44类通用、已启用领域及 .codingkeeper/prompts/*.md 项目燃料；packs/enable/disable 查看和原子配置领域包，配置保存在 fuel-packs.json；ck enqueue 接受文本、--file 或 --prompt，与验收共享锁。轮换游标持久化，队列任务优先。只有设置 CODEXC_LOOP_IDLE=1 显式开启 burn 时，才会在空队列轮换燃料；连续两遍无源码产出后在线等待新料，不发送模型请求，新任务或项目 Prompt 变更自动恢复。默认不自动 burn。验收一个队列任务后重置空转计数。自定义 CODEXC_LOOP_IDLE 文本不轮换；CODEXC_PROMPT_ROTATION=0 保留单条通用指令。
+ck prompts list/show/add 管理45类通用、已启用领域及 .codingkeeper/prompts/*.md 项目燃料；packs/enable/disable 查看和原子配置领域包，配置保存在 fuel-packs.json；ck enqueue 接受文本、--file 或 --prompt，与验收共享锁。轮换游标持久化，队列任务优先。只有设置 CODEXC_LOOP_IDLE=1 显式开启 burn 时，才会在空队列轮换燃料；连续两遍无源码产出后在线等待新料，不发送模型请求，新任务或项目 Prompt 变更自动恢复。默认不自动 burn。验收一个队列任务后重置空转计数。自定义 CODEXC_LOOP_IDLE 文本不轮换；CODEXC_PROMPT_ROTATION=0 保留单条通用指令。
 
 headless worker、gate、reviewer 使用独立的受管进程组。阶段结束先清理后台组成员再验证源码；runner 被 SIGKILL 后，监护进程发现 owner 消失会停止本组。主动创建新 session 的守护进程不属于这个进程组；需要由项目 gate/工具自身管理。headless evidence 保留 worker Prompt、输出及 burn 目标。
 
@@ -236,4 +236,4 @@ headless worker、gate、reviewer 使用独立的受管进程组。阶段结束�
 
 ## 改进燃料与晨报
 
-内置目录为44类通用改进燃料及17包/85类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。显式设置 CODEXC_LOOP_IDLE=1 的运行实例才会在队列空时持续轮换；两遍无改动后在线等待，默认每小时复查。等待燃料时，ready 队列与燃料变化每轮检查，源码指纹默认每60秒复查；可用 CODEXC_SOURCE_RECHECK=0 改为每轮复查。待人类决策的事项用 ck propose --file decision.md 记录到 review-needed，早晨 ck morning 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和[领域指南](FUEL-DOMAINS.md)，回归结果见[领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。
+内置目录为45类通用改进燃料及17包/85类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。每种燃料都附带适用时检查新手能否独立完成首个有用结果的共同约定，`onboarding` 方向从干净环境检查首次安装、配置到首个成功结果，`guided-onboarding` 检查安装配置完成后核心操作的分步引导。显式设置 CODEXC_LOOP_IDLE=1 的运行实例才会在队列空时持续轮换；两遍无改动后在线等待，默认每小时复查。等待燃料时，ready 队列与燃料变化每轮检查，源码指纹默认每60秒复查；可用 CODEXC_SOURCE_RECHECK=0 改为每轮复查。待人类决策的事项用 ck propose --file decision.md 记录到 review-needed，早晨 ck morning 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和[领域指南](FUEL-DOMAINS.md)，回归结果见[领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。

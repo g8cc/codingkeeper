@@ -38,11 +38,52 @@ class ProductFuelAudit(unittest.TestCase):
     def test_catalog_covers_product_user_and_business_value(self):
         names = {line.split('\t')[0] for line in self.cli('prompts', 'list').stdout.splitlines()}
         self.assertGreaterEqual(len(names), 32)
-        self.assertTrue({'onboarding', 'accessibility', 'activation', 'conversion',
+        self.assertTrue({'onboarding', 'guided-onboarding', 'accessibility', 'activation', 'conversion',
                          'data-portability', 'operating-cost', 'product-discovery'} <= names)
         prompt = self.cli('prompts', 'show', 'conversion').stdout
         self.assertIn('ck propose', prompt)
         self.assertIn('不编造', prompt)
+
+    def test_newcomer_guidance_is_actionable_and_shared_across_fuel_sources(self):
+        onboarding = self.cli('prompts', 'show', 'guided-onboarding').stdout
+        for expected in ('安装配置完成后', '干净环境', '首个有用结果', '预期结果', '恢复步骤'):
+            self.assertIn(expected, onboarding)
+        self.assertIn('准备/安装', self.cli('prompts', 'show', 'onboarding').stdout)
+
+        shared = '新手用户能否从项目现有入口独立完成首个有用结果'
+        for ident in ('correctness', 'rag-citations'):
+            with self.subTest(ident=ident):
+                self.assertIn(shared, self.cli('prompts', 'show', ident).stdout)
+
+        (self.world / 'custom.md').write_text('检查一个项目特有的操作路径。\n')
+        self.cli('prompts', 'add', 'custom-guide', '--file', 'custom.md')
+        self.assertIn(shared, self.cli('prompts', 'show', 'custom-guide').stdout)
+
+    def test_newcomer_contract_reaches_selected_reserved_and_enqueued_overrides(self):
+        shared = '新手用户能否从项目现有入口独立完成首个有用结果'
+        self.env['CODEXC_PROMPT_IDS'] = 'guided-onboarding,rag-citations'
+        for ident in ('guided-onboarding', 'rag-citations'):
+            selected = json.loads(self.cli('prompts', 'next', '--reserve').stdout)
+            self.assertEqual((selected['id'], selected['count']), (ident, 2))
+            self.assertIn(shared, selected['prompt'])
+            repeated = json.loads(self.cli('prompts', 'next', '--reserve').stdout)
+            self.assertEqual(repeated, selected)
+            self.cli('prompts', 'complete', selected['token'])
+
+        custom = '按项目现有导出入口完成操作，并核对生成文件。'
+        (self.world / 'custom.md').write_text(custom + '\n')
+        self.cli('prompts', 'add', 'guided-onboarding', '--file', 'custom.md')
+        self.env['CODEXC_PROMPT_IDS'] = 'guided-onboarding'
+        selected = json.loads(self.cli('prompts', 'next', '--reserve').stdout)
+        self.assertEqual((selected['id'], selected['count']), ('guided-onboarding', 1))
+        self.assertIn(custom, selected['prompt'])
+        self.assertIn(shared, selected['prompt'])
+        self.cli('prompts', 'complete', selected['token'])
+        self.cli('enqueue', '--prompt', 'guided-onboarding')
+        queue = (self.state / 'queue.md').read_text()
+        self.assertIn(selected['prompt'].splitlines()[0], queue)
+        self.assertIn(custom, queue)
+        self.assertIn(shared, queue)
 
     def test_existing_full_custom_catalog_survives_builtin_expansion(self):
         directory = self.state / 'prompts'
@@ -51,7 +92,7 @@ class ProductFuelAudit(unittest.TestCase):
         for i in range(54):
             (directory / ('legacy-%02d.md' % i)).write_text('existing project recipe')
         prompt = json.loads(self.cli('prompts', 'next').stdout)
-        self.assertEqual(prompt['count'], 98)
+        self.assertEqual(prompt['count'], 99)
 
     def test_project_can_select_a_relevant_fuel_subset(self):
         self.env['CODEXC_PROMPT_IDS'] = 'onboarding,security,conversion'

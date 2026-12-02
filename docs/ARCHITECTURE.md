@@ -56,4 +56,4 @@ queue.md(## ready) → 投喂 → worker 回合 → gate.sh(真实退出码)
 现有实现: codex(sqlite→rollout尾)、claude(JSONL isApiErrorMessage)、pi(stopReason)、
 opencode(session_v2/message 表)、zcode(--prompt/--resume, 会话文件)、dsh(--json session/final 事件与 --session-id)。
 
-改进燃料：`ck-prompts.py` 内置 44 类通用改进燃料，`ck-fuel-packs.py` 提供 17 包/85 类领域燃料。Agent依据实际能力选择包；Keeper用 acceptance.lock 原子保存 fuel-packs.json、合并自定义目录并持久化轮换，目录/顺序变化重启扫描。自定义文件上限128，合并目录上限512；任务入队与验收共用 acceptance.lock。worker/gate/review 共享进程组监护，owner 消失后停止本组，验收在获得事务锁后再检查候选。
+改进燃料：`ck-prompts.py` 内置 45 类通用改进燃料，`ck-fuel-packs.py` 提供 17 包/85 类领域燃料。所有通用、领域与项目自定义方向共用的新手体验约定；`onboarding` 检查端到端首次使用，`guided-onboarding` 深查核心操作的分步引导。Agent依据实际能力选择包；Keeper用 acceptance.lock 原子保存 fuel-packs.json、合并自定义目录并持久化轮换，目录/顺序变化重启扫描。自定义文件上限128，合并目录上限512；任务入队与验收共用 acceptance.lock。worker/gate/review 共享进程组监护，owner 消失后停止本组，验收在获得事务锁后再检查候选。

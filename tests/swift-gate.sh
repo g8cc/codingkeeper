@@ -24,7 +24,18 @@ run_bounded() {
     local limit="$1"; shift
     "$@" > "$tmp_out" 2>&1 &
     local pid=$!
-    ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+    (
+        # Killing this shell alone would orphan sleep, keeping captured output
+        # open until the deadline. Reap its timer before ending the watchdog.
+        trap 'for timer in $(jobs -p); do
+                  kill "$timer" 2>/dev/null
+                  wait "$timer" 2>/dev/null
+              done
+              exit 0' TERM INT
+        sleep "$limit" &
+        wait "$!"
+        kill -9 "$pid" 2>/dev/null
+    ) &
     local watchdog=$!
     wait "$pid"; local rc=$?
     kill "$watchdog" 2>/dev/null

@@ -87,12 +87,12 @@ class FuelExtensionAudit(unittest.TestCase):
 
     def test_general_and_domain_catalogs_are_separate_and_inspection_is_read_only(self):
         core = self.cli('prompts', 'list').stdout
-        self.assertEqual(len(core.splitlines()), 44)
+        self.assertEqual(len(core.splitlines()), 45)
         self.assertNotIn('rag-citations', core)
         all_fuel = self.cli('prompts', 'list', '--all').stdout
-        self.assertEqual(len(all_fuel.splitlines()), 129)
+        self.assertEqual(len(all_fuel.splitlines()), 130)
         info = json.loads(self.cli('prompts', 'packs', '--json').stdout)
-        self.assertEqual((info['core_count'], info['domain_count'], len(info['packs'])), (44, 85, 17))
+        self.assertEqual((info['core_count'], info['domain_count'], len(info['packs'])), (45, 85, 17))
         self.assertFalse(any(item['enabled'] for item in info['packs']))
         self.assertIn('适用条件', self.cli('prompts', 'show', 'rag-citations').stdout)
         self.assertFalse((self.state / 'fuel-packs.json').exists())
@@ -110,7 +110,7 @@ class FuelExtensionAudit(unittest.TestCase):
         self.assertEqual(json.loads(before)['enabled'], ['finance', 'retrieval'])
         self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
         listed = self.cli('prompts', 'list').stdout
-        self.assertEqual(len(listed.splitlines()), 54)
+        self.assertEqual(len(listed.splitlines()), 55)
         self.assertIn('finance-amounts', listed)
         self.assertIn('rag-citations', listed)
         self.cli('prompts', 'disable', 'finance')
@@ -175,7 +175,7 @@ class FuelExtensionAudit(unittest.TestCase):
         self.assertIn('finance-amounts', listed)
         self.assertNotIn('dev-protocols', listed)
         self.env['CODEXC_FUEL_PACKS'] = ''
-        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 44)
+        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 45)
         self.env['CODEXC_PROMPT_IDS'] = 'rag-citations,finance-amounts'
         first = json.loads(self.cli('prompts', 'next').stdout)
         second = json.loads(self.cli('prompts', 'next').stdout)
@@ -188,10 +188,10 @@ class FuelExtensionAudit(unittest.TestCase):
         self.cli('prompts', 'add', 'rag-citations', '--file', 'custom.md')
         self.assertIn('rag-citations', self.cli('prompts', 'list').stdout)
         self.cli('prompts', 'enable', 'retrieval')
-        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 49)
+        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 50)
         self.assertIn('project-specific', self.cli('prompts', 'show', 'rag-citations').stdout)
         self.cli('prompts', 'disable', 'retrieval')
-        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 45)
+        self.assertEqual(len(self.cli('prompts', 'list').stdout.splitlines()), 46)
         self.assertIn('rag-citations', self.cli('prompts', 'list').stdout)
 
     def test_full_custom_catalog_with_all_domains_fits_and_filter_cannot_bypass_capacity(self):
@@ -200,7 +200,7 @@ class FuelExtensionAudit(unittest.TestCase):
             (directory / ('custom-%03d.md' % i)).write_text('existing project direction')
         names = [item['id'] for item in json.loads(self.cli('prompts', 'packs', '--json').stdout)['packs']]
         self.cli('prompts', 'enable', *names)
-        self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['count'], 257)
+        self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['count'], 258)
         # Both runners consume this real TSV/base64 adapter, not the JSON CLI.
         body = r'''
 set -eu
@@ -215,7 +215,7 @@ printf '%s\t%s\n' "$BURN_PROMPT_ID" "$BURN_NOOP_LIMIT"
         result = subprocess.run(['/bin/bash', '-c', body, 'fuel-adapter', str(ROOT)],
                                 cwd=self.world, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'reliability\t514')
+        self.assertEqual(result.stdout.strip(), 'reliability\t516')
         self.env['CODEXC_PROMPT_IDS'] = 'security'
         (self.world / 'new.md').write_text('extra direction')
         result = self.cli('prompts', 'add', 'overflow', '--file', 'new.md', success=False)

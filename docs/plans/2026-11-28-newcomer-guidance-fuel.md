@@ -1,0 +1,58 @@
+# 新手引导体验燃料
+
+状态：进行中。开始：2026-11-28；续接：2026-12-02。
+
+## 用户结果与验收条件
+
+所有通用、领域和项目自定义燃料在涉及用户可见流程时，都会要求检查新手是否能独立完成首个有用结果；有证据的具体阻碍要补足可执行操作、预期反馈和安全恢复路径。专门的 `onboarding` 方向从干净环境走通首次使用。纯后台或无适用路径的任务可以说明不适用，不为凑任务创造 UI 或教程。
+
+通过 `prompts show` 验证专门方向和共同约定，并覆盖通用、领域、自定义燃料；目标测试全绿；完整门禁无失败，环境性跳过需用独立补验关闭。
+
+## 范围与约束
+
+- 实现入口：`ck-prompts.py` 共享任务合同、`onboarding` 与 `guided-onboarding` 配方。
+- 回归：`tests/product-fuel-audit.py`、`tests/prompts-audit.py`、`tests/fuel-extension-audit.py`。
+- 更新当前燃料、架构和操作文档；保留日期历史审计结论。
+- 修复验收中实际复现的 Swift 测试门禁计时进程残留，仅涉及 `tests/swift-gate.sh` 与其回归，不改运行时或超时预算。
+- 不调用真实模型或修改其他项目运行状态；完成验证后按用户已有授权提交。
+- 核对源码入口与已安装燃料副本，必要时仅原子同步本次修改，不重装或重启服务。
+
+## 步骤
+
+- [x] 阅读现有燃料实现、测试、文档和仓库约束。
+- [x] 增加新手方向与跨来源共享约定的回归，并确认旧实现失败。
+- [x] 完成配方、共享合同和活动目录数量更新。
+- [x] 更新当前文档、目录总数与轮转计数。
+- [x] 运行目标回归：`product-fuel` 13 项、`prompts` 17 项、`fuel-extension` 20 项均通过；`tests/docs-check.py` 通过。
+- [x] 运行 full；56/56 检查齐全、零失败，53 pass、2 pass_with_skips、1 keys inventory report，清理完成。首轮 syntax 的冷缓存 Swift/AppKit probe 在默认 90 秒内超时，被 harness 标记 SKIP；watchdog-deploy 在隔离 HOME 预期跳过两项真实安装探针。随后使用 full 产生的模块缓存，以 `--strict-skips` 单独重跑 syntax，实际 typecheck 通过且 0 SKIP；真实 HOME 部署审计 32 项通过、0 SKIP，关闭这三项环境覆盖缺口。未提高超时或降低断言。
+- [x] 复跑上次 Claude 场景 15 与 Pi 场景 14：本次通过；旧日志已清理，根因仍未确认，不做无证据的运行时修改。
+- [x] 补齐双语 README、变更记录与实际轮转/入队的共同约定回归。
+- [x] 完成两项独立只读复审；新手燃料、Swift watchdog 修复均无阻止提交项。安装源/运行副本 22/22 哈希一致，三个 launchd 作业加载参数与 plist 匹配，未重启服务。
+- [ ] 对最终暂存快照运行 pre-commit full，提交并推送本地领先的提交与本轮变更；检查 GitHub Actions。
+
+## 验证记录
+
+| 源码状态 / 环境 | 命令或用户步骤 | 结果与证据 |
+|---|---|---|
+| 修改前基线 | `python3 tests/product-fuel-audit.py ProductFuelAudit.test_newcomer_guidance_is_actionable_and_shared_across_fuel_sources` | 失败：现有 `onboarding` 没有干净环境验收，共享任务合同也没有新手引导要求。 |
+| 修改后 | `python3 tests/product-fuel-audit.py`; `python3 tests/prompts-audit.py`; `python3 tests/fuel-extension-audit.py`; `python3 tests/docs-check.py` | 全部通过：13、17、20 项回归；文档检查通过。
+| 2026-11-28 full（前轮交接记录） | `tests/run-all --profile full --keep-artifacts --report /private/tmp/ck-20261128-newcomer-guidance-full.json` | 失败：Claude 场景 15 未停炉、review 调用 0/2；Pi 场景 14 未验收、调用 3/4。2026-12-02 核对时原临时报告和日志已不存在，不能据此确定根因。 |
+| 2026-12-02 重新复现 | `tests/run-all integration --keep-artifacts --report /private/tmp/ck-20261202-integration-repro.json` | 5/5 通过、退出 0、清理完成；四工具的场景 14 均为 4 次审查后验收、场景 15 均为 2 次后停炉；私有产物 `/private/tmp/ck-tests-ie3zj46g`。 |
+| 2026-12-02 配方边界与投喂复核 | `python3 tests/product-fuel-audit.py`; `python3 tests/docs-check.py`; `git diff --check` | 收紧 guided 起点的回归先因缺少“安装配置完成后”失败，修改后 13 项通过；docs 与 diff 检查通过。新增实际 reserve/complete、显式筛选、同名项目覆盖、enqueue --prompt 内容验证。 |
+| 2026-12-02 Swift 门禁回归 | 旧实现最小复现、`tests/run-all --suite swift-gate --keep-artifacts --report /private/tmp/ck-20261202-swift-gate-report.json` | 旧实现捕获输出分别等待 4.402/4.094 秒，普通文件输出仍有计时 PID 残留；新实现 7 项通过。根因是只终止 watchdog shell，sleep 子进程仍持有输出管道。补足 TERM/INT 下子进程终止与回收，保留默认 90 秒及错误返回语义。 |
+| 2026-12-02 真实 Swift 补验 | 使用已完成编译的私有缓存运行 `tests/run-all syntax --strict-skips --keep-artifacts`，不改变默认超时 | syntax 通过，无 SKIP，退出 0，清理完成；持久报告 `~/.codingkeeper/verification/2026-12-02-newcomer-guidance-fuel/syntax-final-report.json`。 |
+| 2026-12-02 完整离线门禁 | `tests/run-all --profile full --keep-artifacts --report ~/.codingkeeper/verification/2026-12-02-newcomer-guidance-fuel/full-report.json` | 56/56 检查齐全、0 失败、退出 0、cleanup 完成；53 pass、2 pass_with_skips、1 keys inventory report。integration 5/5 全通过，Claude/Pi 上轮失败场景本轮未复现。报告状态 `passed_with_skips`；SKIP 只来自冷缓存 Swift probe 和隔离 HOME 的 2 项真实安装探针，分别由严格 syntax 及真实 HOME 部署审计补验通过。全日志保存在同目录 `full-logs/`，原始 scratch 在 `/private/tmp/ck-tests-vzk0qdx_`。 |
+| 2026-12-02 Swift 与文档补验 | `CK_CLANG_TEST_CACHE=<full 的 swift-cache> CK_SWIFT_TEST_CACHE=<full 的 swift-cache> tests/run-all syntax --strict-skips ...`; `tests/docs-check.py`; `tests/run-all --suite docs ...` | syntax 真实 typecheck 通过且无 SKIP，首次完整 docs 检查及最终 docs 套件均通过。模块缓存只复用编译产物，未略过 probe 或目标源码 typecheck。报告 `syntax-final-report.json`、`docs-final-report.json`。 |
+| 2026-12-02 安装与运行状态 | 原子替换 `~/.codingkeeper/bin/ck-prompts.py`；`python3 tests/watchdog-deploy-audit.py -q`；哈希比较与只读 launchctl 核对 | 仅同步此前漂移的 prompt 文件；源/运行文件 22/22 一致；真实 HOME 审计 32/32 通过、0 SKIP。三个 LaunchAgent 的加载参数均与 plist 一致，watchdog running，两个定时作业当时 not running；未重启。安装前副本 `ck-prompts.before.py`，哈希前后记录在 `runtime-before.json` / `runtime-after.json`。 |
+| 最终提交、远端 CI | 待运行 | 提交钩子和 GitHub Actions 结果待填；未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。历史 11-28 集成失败本轮未复现，但原报告已丢失，根因仍未知。 |
+
+## 复审与安装核对
+
+- 独立只读复审确认共享约定覆盖 `show`、实际轮转、显式筛选、项目覆盖和入队，通用/领域/自定义来源均不能绕过；两条上手方向职责分开，数量和阈值一致。
+- Swift 门禁独立复审无必须修改项；Bash 3.2.57 语法与 7 项回归均通过。真实 Swift 补验也已通过。
+- 本机 `ck prompts show guided-onboarding` 已看到同步后的新内容；22 个运行文件现已全部与源码一致。三个 launchd 已加载参数均与安装 plist 匹配；watchdog 正在运行，daily 与 alive 为定时作业的非运行状态。本轮仅只读核查，未重启。
+- 前轮审计修复已在本地提交 `22bc2bd`，本轮验收后随新提交一并推送；旧远端 CI 不能代表该提交已验收。
+
+## 交接与未解决项
+
+暂未执行真实用户访谈、桌面交互或在线模型回合；该燃料要求用干净环境/本地模拟验证，不把这些未做的研究作为结论。

@@ -2,18 +2,18 @@
 
 **方向叫「改进燃料」，具体可验收的任务叫「改进工单」。** 内部验收单元仍使用 leaf，历史 `ck leaves` 和叶子 ID 继续兼容。`ck fuel` 查询的是供应商和 token 消耗；`ck prompts` 管理的是改进方向。
 
-## 44 类通用燃料与 85 类领域燃料
+## 45 类通用燃料与 85 类领域燃料
 
-内置可用目录共 129 类：44 类通用燃料，以及 17 个领域包中的 85 类领域燃料。默认只启用通用目录；领域包按项目已有能力组合。燃料提供寻找问题的方法，不代表每个项目必须做 129 项改动。每轮先确认实际能力、已有工作、用户收益、成本和验收，再完成一个完整结果。不存在界面、SDK 或商业入口的项目可以记录不适用，不能凭空补出一套产品。
+内置可用目录共 130 类：45 类通用燃料，以及 17 个领域包中的 85 类领域燃料。默认只启用通用目录；领域包按项目已有能力组合。燃料提供寻找问题的方法，不代表每个项目必须做 130 项改动。每轮先确认实际能力、已有工作、用户收益、成本和验收，再完成一个完整结果。不存在界面、SDK 或商业入口的项目可以记录不适用，不能凭空补出一套产品。
 
 | 方向 | 燃料 ID | 可以交付的结果示例 |
 |---|---|---|
 | 工程质量 | `correctness`、`reliability`、`security`、`edge-cases`、`test-coverage`、`performance`、`observability`、`dependencies`、`maintainability`、`documentation`、`data-integrity`、`compatibility`、`resource-lifecycle`、`concurrency`、`operability` | 修复可复现错误；恢复不丢状态；关键行为回归；有基线的性能优化；有效诊断与可运行说明 |
-| 用户体验 | `onboarding`、`usability`、`accessibility`、`responsive`、`empty-states`、`error-recovery`、`search-discovery`、`data-portability`、`localization`、`user-feedback`、`user-control`、`supportability`、`information-architecture` | 首次使用成功；少一次重复输入；键盘可达；窄屏可操作；空状态有下一步；失败可重试；数据可备份恢复 |
+| 用户体验 | `onboarding`、`guided-onboarding`、`usability`、`accessibility`、`responsive`、`empty-states`、`error-recovery`、`search-discovery`、`data-portability`、`localization`、`user-feedback`、`user-control`、`supportability`、`information-architecture` | 首次使用成功；新手能按步骤完成核心操作；少一次重复输入；键盘可达；窄屏可操作；空状态有下一步；失败可重试；数据可备份恢复 |
 | 产品能力 | `product-flow`、`integrations`、`api-experience`、`trust-privacy`、`activation`、`retention`、`collaboration`、`product-measurement`、`domain-fit` | 补齐现有核心流程；SDK 样例真正跑通；隐私说明与实现一致；更快获得第一项价值；再次使用能恢复工作 |
 | 商业与交付 | `conversion`、`packaging-value`、`pricing-evidence`、`operating-cost`、`release-readiness`、`product-discovery`、`experiment-design` | 价值表达符合实际功能；可离线运行的演示；收费决策的证据；单位资源成本下降；本地安装包可用；实现明确的小需求 |
 
-所有燃料要求真实依据和适当验证。收入、转化率、客户评价、用户访谈、合规认证必须有来源；没有来源时保留假设和验证办法。测试通过不能替代用户流程、设备或浏览器验收。
+所有燃料要求真实依据和适当验证。收入、转化率、客户评价、用户访谈、合规认证必须有来源；没有来源时保留假设和验证办法。测试通过不能替代用户流程、设备或浏览器验收。所有通用、领域和项目自定义方向共用的新手体验约定是：任务涉及用户可见流程时，检查新手是否能从现有入口独立完成首个有用结果；若发现与任务相关的具体阻碍，补最小的分步操作、预期反馈和安全恢复路径，并用干净环境或本地模拟验证。纯后台改动、没有实际新手路径或缺少证据时注明不适用，不为凑任务新增 UI/教程或重复提示。`onboarding` 方向从干净环境端到端检查准备/安装、配置、首个目标、成功标志和常见错误恢复；`guided-onboarding` 方向检查安装配置完成后核心操作的分步引导。
 
 ## 领域包怎样选择
 
@@ -41,7 +41,7 @@ ck prompts packs --json
 1. 优先执行 `queue.md` 的 `ready` 工单。
 2. 默认工作日09:00–23:00不下发；其余时间允许，同项目人工交互优先。仅在设置 CODEXC_LOOP_IDLE=1 显式开启 burn 后，队列空时才轮换改进燃料，每轮选择一个适用、未被覆盖、可验证的问题。
 3. 有源码变化的成果通过真实 gate 和独立审查后才记为已验收。headless 回合有改动却未提供证据时保留工作区、暂存内容与提交，停炉留待核对；不会重置 Git。
-4. 连续两遍当前生效目录没有源码变化时进入 `waiting_fuel`（仅通用目录为 88 回合，启用检索包后为 98 回合），runner 保持在线且等待期间不请求模型。
+4. 连续两遍当前生效目录没有源码变化时进入 `waiting_fuel`（仅通用目录为 90 回合，启用检索包后为 100 回合），runner 保持在线且等待期间不请求模型。
 5. 新 ready 工单立即执行；燃料/合同变化会重新开放扫描；Git 源码指纹默认每 60 秒复查一次，耗尽目录默认每 3600 秒重新开放。
 
 `CODEXC_FUEL_RECHECK=1800` 把定时复查缩短为半小时；`0` 关闭定时复查，仍响应新工单、源码和燃料变化。等待燃料时，源码指纹默认每 60 秒复查一次，避免每个 5 秒轮询都遍历 Git 文件；`CODEXC_SOURCE_RECHECK=0` 可恢复每轮即时复查，或设置 1–604800 秒的项目级间隔。燃料目录和 ready 队列仍每轮检查。合法范围为 0–604800 秒。复查不清除人工暂停，也不绕过配额、时段、测试失败或独立审查。它保证系统能继续寻找有价值的工作，不保证没有需求差距的项目一定能产生八小时成果。
@@ -61,7 +61,7 @@ ck prompts add export-quality --file ./export-quality.md
 ck enqueue --file ./verified-improvement.md
 ```
 
-项目自定义燃料保存在 `.codingkeeper/prompts/`，可以覆盖同名内置方向；自定义文件上限为 128，活动/可用目录校验上限为 512；全部 129 类内置加 128 类自定义可同时工作。自定义同名领域方向在禁用该包后仍是项目燃料。容量校验独立于方向筛选并在锁内执行，并发加料不能越过最后一个位置。选择了 `CODEXC_PROMPT_IDS` 的 runner 只扫描该名单；新增方向需要加入名单才会参与轮换。
+项目自定义燃料保存在 `.codingkeeper/prompts/`，可以覆盖同名内置方向；自定义文件上限为 128，活动/可用目录校验上限为 512；全部 130 类内置加 128 类自定义可同时工作。自定义同名领域方向在禁用该包后仍是项目燃料。容量校验独立于方向筛选并在锁内执行，并发加料不能越过最后一个位置。选择了 `CODEXC_PROMPT_IDS` 的 runner 只扫描该名单；新增方向需要加入名单才会参与轮换。
 
 runner使用 `next --reserve` 保留当前方向，成功核对无改动或真实验收后才 `complete` 推进。额度失败、超时、投喂失败、时段截止、人工让位及进程退出均不消耗当前方向；重启后继续同一方向。完成令牌在锁内校验，重复完成幂等，错误令牌不改状态；普通 `next` 不绕过已保留方向。
 
