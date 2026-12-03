@@ -1,6 +1,6 @@
 # 新手引导体验燃料
 
-状态：进行中。开始：2026-11-28；续接：2026-12-02。
+状态：实现与本机定向复验完成；交付须通过提交时 full 门禁和当前 SHA 的远端 CI。开始：2026-11-28；续接：2026-12-03。
 
 ## 用户结果与验收条件
 
@@ -34,7 +34,12 @@
 - [x] 加强 XDG 回归：断言 watcher 子进程实际收到由 `XDG_DATA_HOME` 解析出的 `OPENCODE_DATA_DIR`，assistant error 行确实写入目标 SQLite；失败诊断额外输出实际 `ck_tool_snapshot` 结果、数据目录和数据库行。成功路径仅做轻量数据库断言，避免扰动 watcher 时序。没有据旧 artifact 推测运行时代码缺陷。
 - [x] 2026-12-03 目标复验：`python3 tests/provider-supervisor-audit.py` 34/34 通过；XDG 用例、detached status writer 相邻用例均通过。原始 CI 交接超时未在本机复现。
 - [x] 对当前工作区运行 `tests/run-all --profile full --keep-artifacts`：56/56 顶层检查齐全、0 失败、cleanup 完成；53 pass、2 pass_with_skips、1 keys inventory report。随后用 full 生成的模块缓存运行 strict syntax（0 SKIP），并在真实 HOME 运行 `watchdog-deploy-audit.py -q`（32/32、0 SKIP）。未提高超时或降低断言。
-- [ ] 审查并提交 XDG 诊断回归，走 Clash 代理推送；检查该新 SHA 对应的 GitHub Actions。
+- [x] XDG 诊断已提交为 `ccdee36` 并推送；远端 run `47033513558` 仍仅 XDG 用例失败。新 artifact 确认 watcher 目录、SQLite 错误行和实际 snapshot 均正常，外层 standalone 日志早于内部历史水位就绪日志，支持测试过早放行这一竞争路径。
+- [x] 用首次 snapshot 闸门在 Claude、Pi、OpenCode 三条共用路径稳定复现旧测试失败（3/3）；将就绪条件改为工具、pane 和历史水位完成的精确日志后，同组 3/3 通过。相邻 tool-watchers 审计同步精确匹配；未修改运行时或放宽任何超时、交接和清理断言。
+- [x] 本机定向复验：provider-supervisor 34/34、tool-watchers 6/6、strict syntax 0 SKIP、真实 HOME watchdog-deploy 32/32 且 0 SKIP。独立只读复审无阻止提交项。
+- [x] 首次提交门禁收集了 56/56 项检查，但因正常假 tmux 清理超过 5 秒、假 ps 查询超过 3 秒而拒绝提交；没有修改超时或产品行为。为 harness 成功用例补齐仅失败时的诊断，原样隔离复跑 harness 10/10、interaction 8/8 通过；强制 tmux stall 探针确认仍然失败，并完整保留清理错误、调用记录和报告。两次正常命令超时未复现，深层原因不作无证据结论；首轮失败报告保存在证据目录。
+
+本轮提交由 pre-commit 强制运行 `tests/run-all --profile full`，推送后按该提交的完整 SHA 核对 GitHub Actions；历史 CI 结果不替代新提交验收。
 
 ## 验证记录
 
@@ -55,13 +60,17 @@
 | 2026-12-02 首次推送及远端 CI | commit `06df19c7a1fe559dc853300f0c0a9acba8a1d845`; run `46859801612` | run 失败，仅 `audit provider-supervisor` 中 `test_private_codex_watcher_handoff_and_recovery_confirmation` 未在 12 秒内观察到续接 CLI 启动；其余 audit、四工具 integration、headless、fault injection、conformance 与 docs 检查通过。artifact 在 `/private/tmp/codingkeeper-ci-46859801612/`。检查后用闸门把测试事件插入 `main rollout` 与 `stat` 水位采样之间，旧实现稳定漏掉事件；采样先于 ready 日志后，同一测试连续 5/5 通过。 |
 | 2026-12-03 最终验收与远端 CI | `a07e50785c15a714ed7266c8666126ec3ac036e2`; run `46883638911` | CI 唯一失败为 OpenCode XDG 私有 watcher 用例；旧 artifact 未保存 DB/环境，不能定因。本地回归已补路径、事件行、快照及 watcher 环境断言。provider-supervisor 34/34、full 56/56 顶层检查零失败；strict syntax 无 SKIP，真实 HOME watchdog-deploy 32/32 无 SKIP。新的诊断提交及其远端 CI 待验。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
 | 2026-12-03 full 与环境补验 | `tests/run-all --profile full --keep-artifacts --report ~/.codingkeeper/verification/2026-12-03-opencode-xdg-ci/full-report.json`; strict syntax report `syntax-strict-report.json`; `python3 tests/watchdog-deploy-audit.py -q` | full 56/56 检查齐全、0 失败、退出 0、cleanup complete；53 pass、2 pass_with_skips、1 keys report。syntax strict 通过、0 SKIP；真实 HOME watchdog-deploy 32/32 通过、0 SKIP。两个隔离 HOME/冷缓存 SKIP 均有独立补验。full scratch `/private/tmp/ck-tests-8wego448`。 |
+| 2026-12-03 readiness 竞争收敛 | 首次 snapshot 闸门；`python3 tests/provider-supervisor-audit.py`；`python3 tests/tool-watchers-audit.py` | 旧宽匹配稳定失败 3/3，新精确匹配同组通过 3/3；provider-supervisor 34/34、tool-watchers 6/6。证据目录 `~/.codingkeeper/verification/2026-12-03-watcher-readiness/`；新回归只在三个普通工具用例启用，不覆盖 XDG 环境探针或 detached status writer 的 Python wrapper。 |
+| 2026-12-03 环境补验 | 复用已生成的模块缓存运行 strict syntax；真实 HOME `python3 tests/watchdog-deploy-audit.py -q` | 真实 Swift/AppKit typecheck 通过、0 SKIP；部署审计 32/32、0 SKIP。未修改超时或重启服务。 |
+| 2026-12-03 首次提交门禁 | `git commit` 触发 `tests/run-all --profile full` | 56/56 项齐全、52 pass、2 fail、1 pass_with_skips、1 keys report；清理完成。harness 正常假 tmux 清理超时、interaction 假 ps 查询超时；其余检查包括 provider、四工具及 headless 集成、故障注入和 conformance 通过。报告 `full-first-failed-report.json`、日志 `pre-commit-first-failed.log` 保留于本轮证据目录，提交被正常拒绝。 |
+| 2026-12-03 两项超时复验 | `tests/run-all --suite harness --suite interaction --keep-artifacts`；受控强制 stall 诊断探针 | 两组 10/10、8/8 通过，退出 0、清理完成；正常超时未复现。强制 stall 仍使退出码为 1，新增诊断含 launcher、假 tmux 调用及内层报告；未放宽超时、断言或失败退出。报告 `harness-interaction-recheck-report.json`。 |
 
 ## 复审与安装核对
 
 - 独立只读复审确认共享约定覆盖 `show`、实际轮转、显式筛选、项目覆盖和入队，通用/领域/自定义来源均不能绕过；两条上手方向职责分开，数量和阈值一致。
 - Swift 门禁独立复审无必须修改项；Bash 3.2.57 语法与 7 项回归均通过。真实 Swift 补验也已通过。
 - 本机 `ck prompts show guided-onboarding` 已看到同步后的新内容；燃料副本与 supervisor 运行副本已原子同步，运行审计通过。三个 launchd 已加载参数均与安装 plist 匹配；watchdog 正在运行，daily 与 alive 为定时作业的非运行状态。本轮未重启服务。
-- 前轮审计修复已包含在 `ba57aa4` 及其后续 `06df19c`；`06df19c` 的 CI 暴露了独立 Codex watcher 水位竞争，已加入确定性回归并完成本机 provider-supervisor 复验，等待最终提交与 CI。
+- 前轮运行时修复已包含在 `ba57aa4`、`06df19c`、`a07e507`；本轮新增 XDG 诊断和非 Codex 就绪竞争回归，仅修改测试。远端旧失败证据保留在 `/private/tmp/codingkeeper-ci-47033513558-verified/`。
 
 ## 交接与未解决项
 

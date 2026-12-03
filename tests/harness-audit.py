@@ -183,7 +183,26 @@ class HarnessCancellationTests(unittest.TestCase):
         self.launcher = subprocess.Popen(
             [sys.executable, str(self.repo / 'tests/isolate.py')], env=self.env,
             stdin=subprocess.DEVNULL, stdout=self.output, stderr=subprocess.STDOUT)
-        self.assertEqual(self.launcher.wait(timeout=12), 0)
+        code = self.launcher.wait(timeout=12)
+        diagnostic = ''
+        if code != 0:
+            launcher_text = self.output_path.read_text(errors='replace')
+            tmux_text = (self.tmux_log.read_text(errors='replace')
+                         if self.tmux_log.exists() else '<missing>')
+            report_path = None
+            for line in launcher_text.splitlines():
+                if line.startswith('Test artifacts: '):
+                    report_path = Path(line.split(': ', 1)[1]) / 'report.json'
+                    break
+            report_text = (report_path.read_text(errors='replace')
+                           if report_path is not None and report_path.exists() else '<missing>')
+            diagnostic = '\n'.join((
+                'HARNESS_AUDIT_TMUX_STALL=' + repr(self.env.get('HARNESS_AUDIT_TMUX_STALL')),
+                'launcher=' + str(self.output_path) + '\n' + launcher_text,
+                'fake tmux=' + str(self.tmux_log) + '\n' + tmux_text,
+                'inner report=' + str(report_path) + '\n' + report_text,
+            ))
+        self.assertEqual(code, 0, diagnostic)
         for line in self.output_path.read_text().splitlines():
             if line.startswith('Test artifacts: '):
                 self.artifacts = Path(line.split(': ', 1)[1])

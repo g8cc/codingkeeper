@@ -639,8 +639,27 @@ while True:
         except (OSError, ValueError):
             return {'marker': str(marker), 'missing_or_invalid': True}
 
+    def install_initial_snapshot_gate(self, tool, entered, release):
+        real_python = shutil.which('python3')
+        self.assertTrue(real_python, 'python3 is required for the snapshot race fixture')
+        wrapper = self.bin / 'python3'
+        self.assertFalse(wrapper.exists(), 'snapshot gate would overwrite another Python fixture')
+        wrapper.write_text(
+            f'#!{sys.executable}\n'
+            'import os,sys,time\n'
+            'from pathlib import Path\n'
+            f'entered=Path({str(entered)!r}); release=Path({str(release)!r})\n'
+            f'if (len(sys.argv)==5 and sys.argv[1:4]==["-", {tool!r}, {self.session_source!r}]\n'
+            '        and not entered.exists()):\n'
+            '    entered.touch()\n'
+            '    deadline=time.monotonic()+15\n'
+            '    while not release.exists() and time.monotonic()<deadline: time.sleep(.005)\n'
+            '    if not release.exists(): sys.exit("initial snapshot gate was not released")\n'
+            f'os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n')
+        wrapper.chmod(0o755)
+
     def exercise_private_tmux(self, tool, alternate_home=False, loop_wait=False, watermark_race=False,
-                              probe_xdg_directory=False):
+                              probe_xdg_directory=False, snapshot_race=False):
         real_tmux = shutil.which('tmux')
         if not real_tmux:
             self.skipTest('tmux unavailable')
@@ -686,6 +705,10 @@ while True:
         self.addCleanup(lambda: tmux('kill-server'))
         watermark_entered = self.world / 'rollout-watermark-entered'
         watermark_release = self.world / 'rollout-watermark-release'
+        snapshot_entered = self.world / 'initial-snapshot-entered'
+        snapshot_release = self.world / 'initial-snapshot-release'
+        if snapshot_race:
+            self.install_initial_snapshot_gate(tool, snapshot_entered, snapshot_release)
         if watermark_race:
             real_stat = shutil.which('stat')
             self.assertTrue(real_stat, 'stat is required for the watermark race fixture')
@@ -723,11 +746,12 @@ while True:
             owner = tmux('show-option', '-p', '-v', '-t', pane, '@codexc_owner').stdout.strip()
             self.assertTrue(pane.startswith('%'), pane)
             watchlog = self.world / 'logs/codexc-watch.log'
-            armed = 'main rollout' if tool == 'codex' else 'watcher armed'
+            armed = ('main rollout' if tool == 'codex' else
+                     f'watcher-{tool}: watcher armed on pane {pane} (historical events skipped)')
+            ready = lambda: watchlog.exists() and armed in watchlog.read_text()
             if watermark_race:
                 self.wait_for(watermark_entered.exists,
                               'Codex watcher did not reach the initial rollout watermark')
-                ready = lambda: watchlog.exists() and armed in watchlog.read_text()
                 if ready():
                     # Before the fix, readiness was logged before the watermark.
                     # Append inside that window so the old ordering misses it.
@@ -740,8 +764,21 @@ while True:
                     self.wait_for(ready, 'Codex watcher did not publish post-watermark readiness')
                     self.configure(tool, 'new')
                     self.append_terminal(tool)
+            elif snapshot_race:
+                self.wait_for(snapshot_entered.exists,
+                              tool + ' watcher did not reach the initial historical snapshot')
+                if ready():
+                    # A launcher log is too early: this event becomes historical.
+                    self.configure(tool, 'new')
+                    self.append_terminal(tool)
+                    snapshot_release.touch()
+                else:
+                    snapshot_release.touch()
+                    self.wait_for(ready, tool + ' watcher did not publish post-snapshot readiness')
+                    self.configure(tool, 'new')
+                    self.append_terminal(tool)
             else:
-                self.wait_for(lambda: watchlog.exists() and armed in watchlog.read_text(),
+                self.wait_for(ready,
                               'real watcher did not bind its main ' + tool + ' session')
             if probe_xdg_directory and tool == 'opencode':
                 expected = str((Path(self.environment['XDG_DATA_HOME']) / 'opencode').resolve())
@@ -751,9 +788,9 @@ while True:
                                  json.dumps(self.watcher_environment_diagnostic(), ensure_ascii=False))
             if loop_wait:
                 self.wait_for(lambda: 'task fed:' in watchlog.read_text(), 'delivery loop did not feed its queued task')
-            elif not watermark_race:
+            elif not (watermark_race or snapshot_race):
                 self.configure(tool, 'new')
-            if not watermark_race:
+            if not (watermark_race or snapshot_race):
                 self.append_terminal(tool)
                 if probe_xdg_directory and tool == 'opencode':
                     expected = (Path(self.environment['XDG_DATA_HOME']) / 'opencode'
@@ -828,6 +865,7 @@ while True:
                                  '\n' + '\n'.join(diagnostic)) from error
         finally:
             watermark_release.touch()
+            snapshot_release.touch()
             tmux('kill-server')
             os.close(master)
             if self.process.poll() is None:
@@ -843,13 +881,13 @@ while True:
         self.exercise_private_tmux('codex', watermark_race=True)
 
     def test_private_claude_watcher_handoff_and_recovery_confirmation(self):
-        self.exercise_private_tmux('claude')
+        self.exercise_private_tmux('claude', snapshot_race=True)
 
     def test_private_pi_watcher_handoff_and_recovery_confirmation(self):
-        self.exercise_private_tmux('pi')
+        self.exercise_private_tmux('pi', snapshot_race=True)
 
     def test_private_opencode_watcher_handoff_and_recovery_confirmation(self):
-        self.exercise_private_tmux('opencode')
+        self.exercise_private_tmux('opencode', snapshot_race=True)
 
     def test_private_pi_native_agent_directory_handoff(self):
         self.exercise_private_tmux('pi', alternate_home=True)

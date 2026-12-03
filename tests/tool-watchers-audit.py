@@ -97,9 +97,10 @@ watch_and_run_tool "$AUDIT_TOOL" "$$" '%1'
         self.process = subprocess.Popen(["bash", "-c", script, str(ROOT / "codexc")], env=config,
                                         cwd=self.world, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         until = time.monotonic() + 10
+        armed = f"watcher-{tool}: watcher armed on pane %1 (historical events skipped)"
         while time.monotonic() < until:
             logfile = self.world / "codexc-watch.log"
-            if logfile.exists() and "watcher armed" in logfile.read_text():
+            if logfile.exists() and armed in logfile.read_text():
                 break
             time.sleep(.025)
         else:
