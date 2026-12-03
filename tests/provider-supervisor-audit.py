@@ -581,7 +581,66 @@ while True:
         with Path(self.session_source).open('a') as output:
             output.write(json.dumps(row) + '\n')
 
-    def exercise_private_tmux(self, tool, alternate_home=False, loop_wait=False, watermark_race=False):
+    def opencode_snapshot_diagnostic(self):
+        directory = self.opencode_directory()
+        database = directory / 'opencode.db'
+        rows = []
+        try:
+            with closing(sqlite3.connect(database)) as conn:
+                rows = conn.execute(
+                    'SELECT type,seq,data FROM session_message WHERE session_id=? ORDER BY seq',
+                    (SESSION,)).fetchall()
+        except sqlite3.Error as error:
+            rows = ['sqlite error: ' + str(error)]
+        command = '. "$1/ck-watch-tools.sh"; OPENCODE_DIR="$2"; ck_tool_snapshot opencode "$3"'
+        try:
+            result = subprocess.run(['/bin/bash', '-c', command, 'provider-audit', str(ROOT),
+                                     str(directory), SESSION], env=self.environment,
+                                    text=True, capture_output=True, timeout=5)
+            snapshot = {'returncode': result.returncode, 'stdout': result.stdout.strip(),
+                        'stderr': result.stderr.strip()}
+        except (OSError, subprocess.SubprocessError) as error:
+            snapshot = {'error': str(error)}
+        return {'opencode_data_dir': str(directory), 'database': str(database),
+                'database_exists': database.is_file(), 'session_messages': rows,
+                'watcher_snapshot': snapshot}
+
+    def opencode_error_row(self):
+        database = self.opencode_directory() / 'opencode.db'
+        try:
+            with closing(sqlite3.connect(database)) as conn:
+                return conn.execute(
+                    'SELECT type,seq,data FROM session_message WHERE session_id=? AND type=\'assistant\' ORDER BY seq DESC LIMIT 1',
+                    (SESSION,)).fetchone()
+        except sqlite3.Error as error:
+            return ('sqlite error', str(error))
+
+    def install_watcher_environment_probe(self):
+        real_python = shutil.which('python3')
+        self.assertTrue(real_python, 'python3 is required for the watcher environment probe')
+        marker = self.world / 'watcher-environment.json'
+        wrapper = self.bin / 'python3'
+        wrapper.write_text(
+            f'#!{sys.executable}\n'
+            'import json,os,sys\n'
+            f'real_python={real_python!r}\n'
+            'if len(sys.argv) > 1 and sys.argv[1].endswith("ck-watcher.py"):\n'
+            '    with open(os.environ["AUDIT_WATCHER_ENV_PATH"], "w") as output:\n'
+            '        json.dump({key:os.environ.get(key) for key in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME")}, output)\n'
+            'os.execv(real_python, [real_python, *sys.argv[1:]])\n')
+        wrapper.chmod(0o755)
+        self.environment['AUDIT_WATCHER_ENV_PATH'] = str(marker)
+        return marker
+
+    def watcher_environment_diagnostic(self):
+        marker = Path(self.environment.get('AUDIT_WATCHER_ENV_PATH', ''))
+        try:
+            return json.loads(marker.read_text())
+        except (OSError, ValueError):
+            return {'marker': str(marker), 'missing_or_invalid': True}
+
+    def exercise_private_tmux(self, tool, alternate_home=False, loop_wait=False, watermark_race=False,
+                              probe_xdg_directory=False):
         real_tmux = shutil.which('tmux')
         if not real_tmux:
             self.skipTest('tmux unavailable')
@@ -590,6 +649,8 @@ while True:
         if alternate_home and tool == 'opencode':
             self.environment.pop('OPENCODE_DATA_DIR', None)
             self.environment['XDG_DATA_HOME'] = str(self.home / '.xdg-data')
+        if probe_xdg_directory and tool == 'opencode':
+            self.install_watcher_environment_probe()
         self.configure(tool)
         self.source(tool)
         socket_directory = tempfile.TemporaryDirectory(prefix='ck-provider-tmux-', dir='/private/tmp')
@@ -682,12 +743,27 @@ while True:
             else:
                 self.wait_for(lambda: watchlog.exists() and armed in watchlog.read_text(),
                               'real watcher did not bind its main ' + tool + ' session')
+            if probe_xdg_directory and tool == 'opencode':
+                expected = str((Path(self.environment['XDG_DATA_HOME']) / 'opencode').resolve())
+                actual = self.watcher_environment_diagnostic().get('OPENCODE_DATA_DIR')
+                self.assertEqual(actual, expected,
+                                 'OpenCode watcher did not receive the XDG-resolved data directory: ' +
+                                 json.dumps(self.watcher_environment_diagnostic(), ensure_ascii=False))
             if loop_wait:
                 self.wait_for(lambda: 'task fed:' in watchlog.read_text(), 'delivery loop did not feed its queued task')
             elif not watermark_race:
                 self.configure(tool, 'new')
             if not watermark_race:
                 self.append_terminal(tool)
+                if probe_xdg_directory and tool == 'opencode':
+                    expected = (Path(self.environment['XDG_DATA_HOME']) / 'opencode'
+                                if alternate_home else Path(self.environment['OPENCODE_DATA_DIR']))
+                    self.assertEqual(self.opencode_directory().resolve(), expected.resolve(),
+                                     'OpenCode fixture did not resolve to the expected data directory')
+                    error_row = self.opencode_error_row()
+                    self.assertIsNotNone(error_row, 'OpenCode fixture did not persist the expected assistant error')
+                    self.assertEqual(error_row[0:2], ('assistant', 1), error_row)
+                    self.assertIn('usage limit exhausted', error_row[2], error_row)
             if loop_wait:
                 state_path = self.project / '.codingkeeper/status.json'
                 def waiting_status():
@@ -729,6 +805,12 @@ while True:
                                 ('provider event', self.project / ('.codingkeeper/provider-' + pane_number + '.json')),
                                 ('supervisor control', self.project / ('.codingkeeper/provider-supervisor-' + pane_number + '.json'))):
                 diagnostic.append(label + '=' + (path.read_text(errors='replace') if path.exists() else '<missing>'))
+            if tool == 'opencode' and probe_xdg_directory:
+                diagnostic.append('watcher environment=' + json.dumps(self.watcher_environment_diagnostic(),
+                                                                       ensure_ascii=False, default=str))
+            if tool == 'opencode':
+                diagnostic.append('opencode diagnostic=' + json.dumps(self.opencode_snapshot_diagnostic(),
+                                                                       ensure_ascii=False, default=str))
             rollout = Path(self.session_source) if tool == 'codex' and self.session_source else None
             if rollout and rollout.exists():
                 diagnostic.append('rollout tail=' + '\n'.join(rollout.read_text(errors='replace').splitlines()[-5:]))
@@ -773,7 +855,7 @@ while True:
         self.exercise_private_tmux('pi', alternate_home=True)
 
     def test_private_opencode_xdg_data_directory_handoff(self):
-        self.exercise_private_tmux('opencode', alternate_home=True)
+        self.exercise_private_tmux('opencode', alternate_home=True, probe_xdg_directory=True)
 
     def test_private_handoff_waits_for_detached_status_writer(self):
         marker = self.world / 'status-writer.pid'

@@ -30,7 +30,11 @@
 - [x] 完成两项独立只读复审；新手燃料、Swift watchdog 修复均无阻止提交项。安装源/运行副本 22/22 哈希一致，三个 launchd 作业加载参数与 plist 匹配，未重启服务。
 - [x] CI attempt 2 的 busy-pane 失败已定位为续接准备期间写入 `loop.halt` 后缺少最终停炉复查；新回归在旧实现下稳定失败，增加停炉复查后与原 busy/manual-halt 场景均通过。
 - [x] 提交 `06df19c` 的远端 CI 发现 Codex watcher 回归等待第二个 CLI 启动超时。补充 artifact 后定位并用闸门稳定复现 rollout 文件事件水位竞争：ready 日志先发布，随后 `stat` 将尚未处理的新事件计入历史水位。将水位采样移到 ready 发布前，旧顺序回归失败，新顺序连续 5 次通过；provider-supervisor 34 项通过。
-- [ ] 对最终暂存快照运行 pre-commit full，提交并推送水位竞争修复；检查该新 SHA 对应的 GitHub Actions。
+- [x] CI run `46883638911` 对 `a07e507` 的唯一失败是 OpenCode XDG 私有 watcher 用例超时；artifact 显示 watcher 已 armed、CLI 仍存活、没有 provider error 事件，但未保存临时 DB 和 watcher 环境，无法从旧证据定因。
+- [x] 加强 XDG 回归：断言 watcher 子进程实际收到由 `XDG_DATA_HOME` 解析出的 `OPENCODE_DATA_DIR`，assistant error 行确实写入目标 SQLite；失败诊断额外输出实际 `ck_tool_snapshot` 结果、数据目录和数据库行。成功路径仅做轻量数据库断言，避免扰动 watcher 时序。没有据旧 artifact 推测运行时代码缺陷。
+- [x] 2026-12-03 目标复验：`python3 tests/provider-supervisor-audit.py` 34/34 通过；XDG 用例、detached status writer 相邻用例均通过。原始 CI 交接超时未在本机复现。
+- [x] 对当前工作区运行 `tests/run-all --profile full --keep-artifacts`：56/56 顶层检查齐全、0 失败、cleanup 完成；53 pass、2 pass_with_skips、1 keys inventory report。随后用 full 生成的模块缓存运行 strict syntax（0 SKIP），并在真实 HOME 运行 `watchdog-deploy-audit.py -q`（32/32、0 SKIP）。未提高超时或降低断言。
+- [ ] 审查并提交 XDG 诊断回归，走 Clash 代理推送；检查该新 SHA 对应的 GitHub Actions。
 
 ## 验证记录
 
@@ -49,7 +53,8 @@
 | 2026-12-02 provider handoff 竞争回归 | 旧实现：`python3 tests/provider-supervisor-audit.py ProviderSupervisorTests.test_manual_halt_during_resume_preparation_cancels_handoff`；新实现：同命令及 busy-pane 场景 | 旧实现失败：OpenCode 原 CLI 在 API 准备挂起时用户创建 `loop.halt`，准备结束后仍被停止并启动续接 CLI。新实现最终停止检查重新读取 `loop.halt`；新回归与原 busy/manual-halt 场景及 34 项 provider-supervisor 审计全部通过。 |
 | 2026-12-02 安装副本同步与补验 | 原子替换 `~/.codingkeeper/bin/ck-tool-supervisor.py`；`python3 tests/watchdog-deploy-audit.py -q`; `CK_CLANG_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/clang-cache CK_SWIFT_TEST_CACHE=/private/tmp/ck-tests-i8x19f0c/swift-cache tests/run-all syntax --strict-skips ...` | 安装前备份 `ck-tool-supervisor.py.before-2026-12-02-provider-racefix`；源码与运行副本 SHA-256 一致；32/32 真实 HOME 部署审计通过，无 SKIP；Swift syntax 严格补验通过，无 SKIP。未重启服务。 |
 | 2026-12-02 首次推送及远端 CI | commit `06df19c7a1fe559dc853300f0c0a9acba8a1d845`; run `46859801612` | run 失败，仅 `audit provider-supervisor` 中 `test_private_codex_watcher_handoff_and_recovery_confirmation` 未在 12 秒内观察到续接 CLI 启动；其余 audit、四工具 integration、headless、fault injection、conformance 与 docs 检查通过。artifact 在 `/private/tmp/codingkeeper-ci-46859801612/`。检查后用闸门把测试事件插入 `main rollout` 与 `stat` 水位采样之间，旧实现稳定漏掉事件；采样先于 ready 日志后，同一测试连续 5/5 通过。 |
-| 最终提交、远端 CI | 水位竞争修复待提交 | 当前 full 与对应新 SHA 的 GitHub Actions 尚待验收。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
+| 2026-12-03 最终验收与远端 CI | `a07e50785c15a714ed7266c8666126ec3ac036e2`; run `46883638911` | CI 唯一失败为 OpenCode XDG 私有 watcher 用例；旧 artifact 未保存 DB/环境，不能定因。本地回归已补路径、事件行、快照及 watcher 环境断言。provider-supervisor 34/34、full 56/56 顶层检查零失败；strict syntax 无 SKIP，真实 HOME watchdog-deploy 32/32 无 SKIP。新的诊断提交及其远端 CI 待验。未验证真实模型/API 回合、在线 provider 健康、已安装桌面点击交互或长时运行。 |
+| 2026-12-03 full 与环境补验 | `tests/run-all --profile full --keep-artifacts --report ~/.codingkeeper/verification/2026-12-03-opencode-xdg-ci/full-report.json`; strict syntax report `syntax-strict-report.json`; `python3 tests/watchdog-deploy-audit.py -q` | full 56/56 检查齐全、0 失败、退出 0、cleanup complete；53 pass、2 pass_with_skips、1 keys report。syntax strict 通过、0 SKIP；真实 HOME watchdog-deploy 32/32 通过、0 SKIP。两个隔离 HOME/冷缓存 SKIP 均有独立补验。full scratch `/private/tmp/ck-tests-8wego448`。 |
 
 ## 复审与安装核对
 
