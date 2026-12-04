@@ -8,6 +8,8 @@
 
 当前记录：
 
+- [2026-12-04 暂停恢复回归预算与覆盖](2026-12-04-validation-fixture-budget.md)
+
 - [2026-11-28 新手引导体验燃料](2026-11-28-newcomer-guidance-fuel.md)
 
 - [2026-11-26 审计问题修复](2026-11-26-audit-fixes.md)

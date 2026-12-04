@@ -2,6 +2,7 @@
 """Behavioral regressions for TUI freshness and daily resume (no APIs/tmux server)."""
 import json
 import os
+import shutil
 import signal
 from pathlib import Path
 import subprocess
@@ -394,12 +395,13 @@ if [ -f .codingkeeper/journal ]; then cat .codingkeeper/journal; fi
 ''')
         self.assertNotIn("accepted after", output)
 
-    def paused_validation(self, phase, pause, replacement=None, banner="1"):
+    def paused_validation(self, phase, pause, replacement=None, banner="1", **environment):
         project = self.world / (phase + '-' + pause + '-' + (replacement or 'unchanged'))
         state = project / '.codingkeeper'
         state.mkdir(parents=True)
-        (project / '.gitignore').write_text('.codingkeeper/\n')
-        subprocess.run(['git', 'init', '-q', str(project)], check=True, capture_output=True, timeout=10)
+        # Keep this status/freshness matrix on the real non-Git leaf path.
+        # Git source integrity has dedicated product-file boundary tests;
+        # an empty repository here adds unrelated Git source inventories.
         (state / 'queue.md').write_text('## ready\n- [ ] task\n')
         (state / 'rollout.jsonl').write_text('')
         completion = (json.dumps(self.done()) + '\n').encode()
@@ -473,7 +475,8 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
             HOME=str(self.world), CODEXC_LOG_DIR=str(self.world / 'logs'),
             CODEXC_ACTIVE_WINDOW='', CODEXC_TOOL='codex', CODEXC_BANNER=banner,
             CODEXC_REQUIRE_GATE='0', CODEXC_REVIEW_PASS='2', CODEXC_REVIEW_ROUNDS='2',
-            CODEXC_REVIEW_PARSE_RETRIES='0', CODEXC_LOOP_STALL='300', CODEXC_TURN_TIMEOUT='3600')
+            CODEXC_REVIEW_PARSE_RETRIES='0', CODEXC_LOOP_STALL='300', CODEXC_TURN_TIMEOUT='3600',
+            GIT_CEILING_DIRECTORIES=str(self.world), **environment)
         return state, output
 
     def test_validation_resume_rechecks_equal_size_completion_replacement(self):
@@ -489,24 +492,53 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
                     self.assertEqual((state / 'feeds').read_text(), 'feed\n')
                     self.assertEqual((state / 'stages').read_text().splitlines().count(phase), 1)
 
+    def assert_validation_resumed(self, state, actual, phase):
+        self.assertEqual(actual, 'clean')
+        self.assertIn('- [x] task', (state / 'queue.md').read_text())
+        self.assertFalse((state / 'loop.halt').exists())
+        receipts = list((state / 'evidence').glob('*/accepted.json'))
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual((state / 'feeds').read_text(), 'feed\n')
+        for name in ('baseline.json', 'candidate.json'):
+            self.assertIs(json.loads((receipts[0].parent / name).read_text())['git'], False)
+        observations = [json.loads(line) for line in (state / 'observations.jsonl').read_text().splitlines()]
+        self.assertTrue(observations)
+        for status in observations:
+            self.assertTrue(status['active'], status)
+            self.assertEqual(status['phase'], phase, status)
+            self.assertEqual(status['next_run_at'], 0, status)
+            self.assertGreater(status['started_at'], 0, status)
+            self.assertFalse(status['parked'], status)
+
     def test_validation_resume_restores_stage_status_and_heartbeat(self):
         for phase, pause, banner in (('gate', 'window', '1'), ('review', 'window', '1'),
                                      ('review', 'manual', '1'), ('gate', 'interaction', '0')):
             with self.subTest(phase=phase, pause=pause, banner=banner):
                 state, actual = self.paused_validation(phase, pause, banner=banner)
-                self.assertEqual(actual, 'clean')
-                self.assertIn('- [x] task', (state / 'queue.md').read_text())
-                self.assertFalse((state / 'loop.halt').exists())
-                self.assertEqual(len(list((state / 'evidence').glob('*/accepted.json'))), 1)
-                self.assertEqual((state / 'feeds').read_text(), 'feed\n')
-                observations = [json.loads(line) for line in (state / 'observations.jsonl').read_text().splitlines()]
-                self.assertTrue(observations)
-                for status in observations:
-                    self.assertTrue(status['active'], status)
-                    self.assertEqual(status['phase'], phase, status)
-                    self.assertEqual(status['next_run_at'], 0, status)
-                    self.assertGreater(status['started_at'], 0, status)
-                    self.assertFalse(status['parked'], status)
+                self.assert_validation_resumed(state, actual, phase)
+
+    def test_validation_status_fixture_tolerates_slow_git_probes(self):
+        # This matrix tests stage state, not a source inventory. Real Git
+        # acceptance and mutation rejection belong to runner-boundaries.
+        # Keep the ordinary 15-second shell budget under known Git latency.
+        binaries = self.world / 'bin'
+        binaries.mkdir()
+        wrapper = binaries / 'git'
+        wrapper.write_text('#!/bin/sh\n'
+                           "printf '%s\\n' \"$*\" >> \"$AUDIT_GIT_CALLS\"\n"
+                           '/bin/sleep 0.32\n'
+                           'exec "$AUDIT_REAL_GIT" "$@"\n')
+        wrapper.chmod(0o755)
+        calls = self.world / 'git-calls'
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        state, actual = self.paused_validation(
+            'review', 'manual', PATH=str(binaries) + os.pathsep + os.environ['PATH'],
+            AUDIT_REAL_GIT=real_git, AUDIT_GIT_CALLS=str(calls))
+        self.assert_validation_resumed(state, actual, 'review')
+        probes = calls.read_text().splitlines()
+        self.assertTrue(probes, 'real leaf snapshots did not probe Git')
+        self.assertEqual(set(probes), {'rev-parse --show-toplevel'})
 
     def test_discovery_does_not_drop_older_active_project(self):
         for i in range(20):

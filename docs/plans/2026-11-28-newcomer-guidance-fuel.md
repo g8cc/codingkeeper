@@ -1,6 +1,6 @@
 # 新手引导体验燃料
 
-状态：燃料实现、测试清理修复及本机 full 验收完成；交付仍须本次提交 full 门禁和当前 SHA 远端 CI 通过。开始：2026-11-28；续接：2026-12-04。
+状态：燃料实现与测试清理修复已在 `d8ca4f6` 完成本机 full、提交门禁及同 SHA 远端 CI。残余暂停恢复测试预算问题继续按[专项计划](2026-12-04-validation-fixture-budget.md)闭环。开始：2026-11-28；续接：2026-12-04。
 
 ## 用户结果与验收条件
 
@@ -53,8 +53,9 @@
 - [x] 最终候选正式目标通过：loop-daily 36 项、harness 10 项、isolate-cleanup 2 项；quick 严格模式 5/5 检查通过且 0 SKIP。两份报告均退出 0、无缺项、清理完成。
 - [x] 对最终候选运行 full：56/56 检查齐全，54 pass、1 pass_with_skips、1 keys report，退出 0、无缺项、清理完成。唯一 SKIP 为隔离 HOME 的两项真实安装探针；原 15 秒下 loop-daily 36 项及四工具/headless 集成均通过。原失败证据继续保留，不将本轮通过当作其额外耗时已定因。
 - [x] 真实 HOME 补验 `python3 tests/watchdog-deploy-audit.py -q`：32/32 通过、0 SKIP，关闭隔离安装探针覆盖缺口；严格 quick 中真实 Swift/AppKit typecheck 也通过且 0 SKIP。未安装、重启服务或调用模型。
-- [ ] 提交前由 pre-commit 再次强制运行 full；提交后以完整 SHA 核对远端，不用较早结果替代。
-- [ ] 推送后核对新完整 SHA 的远端 CI、完整检查、跳过边界及清理结果。
+- [x] `d8ca4f6` 提交门禁强制 full 完整 56/56 检查、零失败，提交树与受测暂存树一致。
+- [x] 同一完整 SHA 的远端 run `47321195766` 成功；56/56 检查齐全、全部退出 0、清理完成。唯一隔离 HOME 的两项安装跳过已有真实 HOME 32/32、无 SKIP 补验；本地/远端 main 一致。
+- [x] 交付复核发现应继续关闭的历史 15 秒测试预算敏感性，原因分析、受控旧失败/新通过及 Git 覆盖补齐转入[专项计划](2026-12-04-validation-fixture-budget.md)，不以这次绿灯冒充原因已修复。
 
 本轮持久证据位于 `~/.codingkeeper/verification/2026-12-04-final-closure/`（旧 SHA full、CI、私有负例与性能对照）及 `~/.codingkeeper/verification/2026-12-04-loop-fixture-cleanup/`（新候选正式验收）。真实模型、在线 provider、桌面 GUI 和长驻服务重新加载仍未作为本轮验收结论。
 

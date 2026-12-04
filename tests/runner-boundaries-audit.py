@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Runner cancellation boundaries with private projects and offline workers."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -126,7 +127,7 @@ class RunnerBoundariesAudit(unittest.TestCase):
         (self.state / 'gate.sh').write_text('#!/bin/bash\nexit 0\n')
         (self.state / 'rollout.jsonl').write_text('')
 
-    def shell(self, body, script='codexc-loop', **environment):
+    def shell(self, body, script='codexc-loop', timeout=30, **environment):
         path = ROOT / script
         marker = '# ---- dispatch' if script == 'codexc-loop' else '\ncase "${1:-}" in'
         source = path.read_text().rsplit(marker, 1)[0]
@@ -135,7 +136,7 @@ class RunnerBoundariesAudit(unittest.TestCase):
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=True)
         try:
-            stdout, stderr = process.communicate(timeout=30)
+            stdout, stderr = process.communicate(timeout=timeout)
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -154,6 +155,13 @@ class RunnerBoundariesAudit(unittest.TestCase):
         self.assertFalse((self.state / 'loop.halt').exists())
         receipts = list((self.state / 'evidence').glob('*/accepted.json'))
         self.assertEqual(len(receipts), 1)
+        for name in ('baseline.json', 'candidate.json'):
+            manifest = json.loads((receipts[0].parent / name).read_text())
+            self.assertIs(manifest['git'], True)
+            self.assertIn('product.txt', manifest['files'])
+            if name == 'candidate.json':
+                self.assertEqual(manifest['files']['product.txt']['sha256'],
+                                 hashlib.sha256((self.world / 'product.txt').read_bytes()).hexdigest())
 
     def headless(self, workers='done', gates='0', reviews='0', body='', **environment):
         self.shell(HEADLESS + body + '\nrun_runner\n', script='codexc-headless',
@@ -392,6 +400,50 @@ run_driver audit
         self.assert_accepted()
         self.assertEqual(len(self.trace('feeds')), 1)
         self.assertEqual(len(self.trace('gates')), 2)
+
+    def test_tui_review_pause_rejects_changed_candidate(self):
+        self.shell(TUI + r'''
+sleep() {
+    if [ -e .codingkeeper/review-cancelled ] && [ ! -e .codingkeeper/mutated ]; then
+        printf 'changed while paused\n' > product.txt
+        touch .codingkeeper/mutated
+        printf 'candidate-mutated\n' >> .codingkeeper/pause-events
+    fi
+}
+pane_alive() {
+    iterations=$((iterations + 1))
+    [ "$iterations" -lt 8 ] && [ ! -e .codingkeeper/loop.halt ]
+}
+review_run() {
+    printf 'review\n' >> .codingkeeper/reviews
+    : > "$2"
+    if [ ! -e .codingkeeper/review-cancelled ]; then
+        touch .codingkeeper/review-cancelled
+        printf 'review-cancelled\n' >> .codingkeeper/pause-events
+        printf window-closed
+        return 125
+    fi
+    printf 'review-resumed\n' >> .codingkeeper/pause-events
+    printf 'BUGS: 0\n' > "$2"
+    printf 0
+}
+run_driver audit
+''', timeout=15)
+        self.assert_parked('automatic runner park')
+        self.assertEqual((self.world / 'product.txt').read_text(), 'changed while paused\n')
+        self.assertEqual(self.trace('pause-events'),
+                         ['review-cancelled', 'candidate-mutated', 'review-resumed'])
+        self.assertEqual(len(self.trace('feeds')), 1)
+        self.assertEqual(self.trace('reviews'), ['review', 'review'])
+        self.assertEqual(list((self.state / 'evidence').glob('*/accepted.json')), [])
+        candidates = list((self.state / 'evidence').glob('*/candidate.json'))
+        self.assertEqual(len(candidates), 1)
+        candidate = json.loads(candidates[0].read_text())
+        self.assertIs(candidate['git'], True)
+        self.assertEqual(candidate['files']['product.txt']['sha256'],
+                         hashlib.sha256(b'original candidate\n').hexdigest())
+        log = (self.world / 'home/.codingkeeper/codexc-watch.log').read_text()
+        self.assertIn('parked: review changed candidate', log)
 
     def test_tui_manual_halt_during_review_does_not_become_parse_failure(self):
         self.shell(TUI + r'''
