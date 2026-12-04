@@ -2,10 +2,14 @@
 """Behavioral regressions for TUI freshness and daily resume (no APIs/tmux server)."""
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,7 +24,7 @@ class LoopDailyAudit(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def shell(self, script, body, **env):
+    def shell(self, script, body, timeout=15, **env):
         path = ROOT / script
         source = path.read_text()
         marker = "# ---- dispatch" if script == "codexc-loop" else '\ncase "${1:-run}" in'
@@ -28,10 +32,274 @@ class LoopDailyAudit(unittest.TestCase):
         config = dict(os.environ, CODEX_HOME=str(self.world), CODEXC_LOOP_NOTIFY="0",
                       CODEXC_NOTIFY="0", CODEXC_LOOP_IDLE="0", CODEXC_BANNER="0")
         config.update(env)
-        run = subprocess.run(["bash", "-c", source + "\n" + body, str(path)],
-                             cwd=self.world, env=config, capture_output=True, text=True, timeout=15)
-        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
-        return run.stdout.strip()
+        run = None
+        pending_signal = None
+
+        def interrupted(signum, _frame):
+            nonlocal pending_signal
+            pending_signal = signum
+            if run is not None:
+                raise KeyboardInterrupt('audit shell interrupted by signal ' + str(signum))
+
+        signals = (signal.SIGINT, signal.SIGTERM)
+        previous = {signum: signal.getsignal(signum) for signum in signals}
+        try:
+            for signum in signals:
+                signal.signal(signum, interrupted)
+            try:
+                run = subprocess.Popen(["bash", "-c", source + "\n" + body, str(path)],
+                                       cwd=self.world, env=config, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
+                if pending_signal is not None:
+                    raise KeyboardInterrupt('audit shell interrupted by signal ' + str(pending_signal))
+                stdout, stderr = run.communicate(timeout=timeout)
+            except BaseException:
+                for signum in signals:
+                    signal.signal(signum, signal.SIG_IGN)
+                if run is not None:
+                    self.kill_shell_group(run.pid)
+                    run.wait(timeout=3)
+                raise
+        finally:
+            for signum in signals:
+                signal.signal(signum, previous[signum])
+            if run is not None:
+                run.stdout.close()
+                run.stderr.close()
+        self.assertEqual(run.returncode, 0, stderr + stdout)
+        return stdout.strip()
+
+    @staticmethod
+    def kill_shell_group(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin can deny KILL for a group containing only zombies. A live
+            # member or a failed inspection must still make cleanup fail.
+            status = subprocess.run(['ps', '-axo', 'pgid=,stat='], capture_output=True,
+                                    text=True, timeout=3, check=True)
+            for line in status.stdout.splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split()
+                if len(parts) != 2 or not parts[0].isdigit():
+                    raise RuntimeError('invalid process-group status: ' + repr(line))
+                if int(parts[0]) == pgid and not parts[1].startswith('Z'):
+                    raise
+
+    def test_shell_timeout_reaps_children_without_killing_unrelated_process(self):
+        unrelated = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        marker = self.world / 'child.pid'
+        communicate = subprocess.Popen.communicate
+        previous = tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))
+
+        def after_child_started(process, *args, **kwargs):
+            if process.args[0] == 'bash':
+                deadline = time.monotonic() + 5
+                published = lambda: marker.exists() and marker.read_text().strip().isdigit()
+                while not published() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(published(), 'Bash did not publish its child PID')
+            return communicate(process, *args, **kwargs)
+
+        def alive(pid):
+            status = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='],
+                                    capture_output=True, text=True, timeout=3)
+            self.assertIn(status.returncode, (0, 1), status.stderr)
+            return any(not line.strip().startswith('Z')
+                       for line in status.stdout.splitlines() if line.strip())
+
+        try:
+            # Start the short test budget only once Bash has actually forked.
+            with patch.object(subprocess.Popen, 'communicate', after_child_started):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.shell('codexc-loop',
+                               'sleep 60 </dev/null >/dev/null 2>&1 &\n'
+                               'printf \'%s\\n\' "$!" > child.pid\nwait', timeout=.05)
+            self.assertEqual(tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)), previous)
+            child = int(marker.read_text())
+            deadline = time.monotonic() + 3
+            while alive(child) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(alive(child), 'timed-out shell left its child alive')
+            self.assertIsNone(unrelated.poll(), 'cleanup killed an unrelated process')
+        finally:
+            if marker.exists():
+                child = int(marker.read_text())
+                if alive(child):
+                    try:
+                        os.kill(child, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            unrelated.terminate()
+            unrelated.wait(timeout=3)
+
+    def test_shell_cleanup_only_ignores_permission_error_for_nonlive_group(self):
+        for state, live in (('Z', False), ('S', True)):
+            with self.subTest(state=state):
+                status = subprocess.CompletedProcess(['ps'], 0, '123 ' + state + '\n', '')
+                with patch('os.killpg', side_effect=PermissionError('denied')), \
+                        patch('subprocess.run', return_value=status):
+                    if live:
+                        with self.assertRaises(PermissionError):
+                            self.kill_shell_group(123)
+                    else:
+                        self.kill_shell_group(123)
+
+    def test_shell_cleanup_does_not_hide_failed_group_inspection(self):
+        with patch('os.killpg', side_effect=PermissionError('denied')), \
+                patch('subprocess.run', side_effect=subprocess.TimeoutExpired('ps', 3)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.kill_shell_group(123)
+
+    def exercise_shell_cancellation(self, signum, phase='running'):
+        fixture = self.world / (phase + '-' + str(signum))
+        fixture.mkdir()
+        marker = fixture / 'shell.pids'
+        restored = fixture / 'handlers-restored'
+        entered, handled, release = (fixture / name for name in ('entered', 'handled', 'release'))
+        driver_path = fixture / 'cancel-driver.py'
+        body = ('sleep 60 </dev/null >/dev/null 2>&1 &\n'
+                'printf \'%s %s\\n\' "$$" "$!" > "$AUDIT_PIDS"\nwait')
+        driver_path.write_text('\n'.join((
+            'import importlib.util, signal, sys, time',
+            'from pathlib import Path',
+            f'spec = importlib.util.spec_from_file_location("audit", {str(Path(__file__).resolve())!r})',
+            'module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)',
+            f'module.ROOT = Path({str(ROOT)!r})',
+            'case = module.LoopDailyAudit("test_empty_baseline_is_single_number")',
+            f'case.world = Path({str(fixture / "driver-world")!r})',
+            'case.world.mkdir()',
+            '(case.world / ".codingkeeper").mkdir()',
+            '(case.world / "sessions").mkdir()',
+            'previous = tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))',
+            f'entered, handled, release = map(Path, {(str(entered), str(handled), str(release))!r})',
+            'def gate(frame):',
+            '    entered.touch()',
+            '    deadline = time.monotonic() + 5',
+            '    while not release.exists():',
+            '        state = frame.f_locals',
+            '        if state.get("pending_signal") is not None or state.get("terminated", False):',
+            '            handled.touch()',
+            '        if time.monotonic() >= deadline: raise RuntimeError("startup gate was not released")',
+            '        time.sleep(.005)',
+            f'phase = {phase!r}',
+            'if phase == "popen_return":',
+            '    real_popen = module.subprocess.Popen',
+            '    def gated_popen(*args, **kwargs):',
+            '        process = real_popen(*args, **kwargs)',
+            '        if args[0][0] == "bash": gate(sys._getframe(1))',
+            '        return process',
+            '    module.subprocess.Popen = gated_popen',
+            'elif phase == "bound":',
+            '    def trace(frame, event, arg):',
+            '        if frame.f_code is case.shell.__func__.__code__ and event == "line" and frame.f_locals.get("run") is not None:',
+            '            sys.settrace(None)',
+            '            gate(frame)',
+            '        return trace',
+            '    sys.settrace(trace)',
+            'try:',
+            f'    case.shell("codexc-loop", {body!r}, AUDIT_PIDS={str(marker)!r})',
+            'finally:',
+            '    sys.settrace(None)',
+            f'    Path({str(restored)!r}).write_text(str(tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)) == previous))',
+        )))
+        unrelated = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        driver = subprocess.Popen([sys.executable, str(driver_path)], start_new_session=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def pids():
+            values = marker.read_text().split() if marker.exists() else []
+            return [int(value) for value in values] if len(values) == 2 and all(v.isdigit() for v in values) else []
+
+        def live_members(owned):
+            result = subprocess.run(['ps', '-p', ','.join(map(str, owned)), '-o', 'pid=,stat='],
+                                    capture_output=True, text=True, timeout=3)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
+            return [row for row in result.stdout.splitlines() if not row.split()[1].startswith('Z')]
+
+        try:
+            deadline = time.monotonic() + 5
+            ready = lambda: bool(pids()) and (phase == 'running' or entered.exists())
+            while not ready() and time.monotonic() < deadline:
+                time.sleep(.01)
+            owned = pids()
+            self.assertTrue(ready(), 'cancellation fixture did not reach its PID/startup gate')
+            driver.send_signal(signum)
+            if phase != 'running':
+                deadline = time.monotonic() + 5
+                while not handled.exists() and driver.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.005)
+                self.assertTrue(handled.exists() or driver.poll() is not None, 'startup signal was not handled')
+                release.touch()
+            driver.communicate(timeout=5)
+            self.assertNotEqual(driver.returncode, 0, 'cancellation became a successful audit')
+            deadline = time.monotonic() + 3
+            while live_members(owned) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(live_members(owned), [], 'cancelled audit left its shell or child alive')
+            self.assertIsNone(unrelated.poll(), 'cancellation cleanup killed an unrelated process')
+            self.assertEqual(restored.read_text(), 'True')
+        finally:
+            release.touch()
+            owned = pids()
+            if owned:
+                self.kill_shell_group(owned[0])
+            self.kill_shell_group(driver.pid)
+            driver.wait(timeout=3)
+            driver.stdout.close()
+            driver.stderr.close()
+            unrelated.terminate()
+            unrelated.wait(timeout=3)
+
+    def test_shell_sigterm_cleans_children_without_killing_unrelated_process(self):
+        self.exercise_shell_cancellation(signal.SIGTERM)
+
+    def test_shell_startup_interrupts_reap_children(self):
+        for phase in ('popen_return', 'bound'):
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(phase=phase, signum=signum):
+                    self.exercise_shell_cancellation(signum, phase)
+
+    def test_shell_restores_interrupt_handlers_after_success_and_failure(self):
+        previous = tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))
+        self.assertEqual(self.shell('codexc-loop', 'printf success'), 'success')
+        self.assertEqual(tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)), previous)
+        with self.assertRaisesRegex(AssertionError, 'errout'):
+            self.shell('codexc-loop', 'printf out; printf err >&2; exit 7')
+        self.assertEqual(tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)), previous)
+
+    def test_shell_cleanup_rejects_malformed_group_status(self):
+        for output in ('123\n', 'malformed ps output\n', 'not-a-pgid Z\n'):
+            with self.subTest(output=output):
+                status = subprocess.CompletedProcess(['ps'], 0, output, '')
+                with patch('os.killpg', side_effect=PermissionError('denied')), \
+                        patch('subprocess.run', return_value=status):
+                    with self.assertRaises(RuntimeError):
+                        self.kill_shell_group(123)
+
+    def test_shell_cleanup_masks_repeated_interrupts(self):
+        previous = tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM))
+        kill = self.kill_shell_group
+        owned = []
+
+        def interrupted_cleanup(pgid):
+            owned.append(pgid)
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                self.assertEqual(signal.getsignal(signum), signal.SIG_IGN)
+                os.kill(os.getpid(), signum)
+            kill(pgid)
+
+        try:
+            with patch.object(self, 'kill_shell_group', interrupted_cleanup):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.shell('codexc-loop', 'sleep 60', timeout=.05)
+            self.assertEqual(tuple(signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)), previous)
+        finally:
+            for pgid in owned:
+                kill(pgid)
 
     def write_rollout(self, records):
         path = self.world / "rollout.jsonl"

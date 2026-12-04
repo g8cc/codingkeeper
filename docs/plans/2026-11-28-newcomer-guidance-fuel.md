@@ -1,6 +1,6 @@
 # 新手引导体验燃料
 
-状态：实现与本机定向复验完成；交付须通过提交时 full 门禁和当前 SHA 的远端 CI。开始：2026-11-28；续接：2026-12-03。
+状态：燃料实现、测试清理修复及本机 full 验收完成；交付仍须本次提交 full 门禁和当前 SHA 远端 CI 通过。开始：2026-11-28；续接：2026-12-04。
 
 ## 用户结果与验收条件
 
@@ -40,6 +40,23 @@
 - [x] 首次提交门禁收集了 56/56 项检查，但因正常假 tmux 清理超过 5 秒、假 ps 查询超过 3 秒而拒绝提交；没有修改超时或产品行为。为 harness 成功用例补齐仅失败时的诊断，原样隔离复跑 harness 10/10、interaction 8/8 通过；强制 tmux stall 探针确认仍然失败，并完整保留清理错误、调用记录和报告。两次正常命令超时未复现，深层原因不作无证据结论；首轮失败报告保存在证据目录。
 
 本轮提交由 pre-commit 强制运行 `tests/run-all --profile full`，推送后按该提交的完整 SHA 核对 GitHub Actions；历史 CI 结果不替代新提交验收。
+
+### 2026-12-04 完整复核与测试清理
+
+- [x] `b6c4ec4c898f12122fd8ec1bbe8e6c34637c844a` 已推送；远端 run `47245109630` 为同一完整 SHA，56/56 检查齐全、54 pass、1 pass_with_skips、1 keys report，退出 0、清理完成。隔离 HOME 跳过的两项部署探针已在真实 HOME 补验通过。
+- [x] 为保留完整本机证据重新执行 full，56/56 齐全但仅 `loop-daily` 两个恢复场景超过原 15 秒；其余通过，cleanup 完成。首次失败报告及日志保留，不用远端绿灯覆盖。
+- [x] 私有无追踪探针复现 review/manual 超时：14、15 秒时 Bash 仍存活，已完成恢复和两次审查，正在真实 `ck-leaf.py accept` / Git；排除该轮暂停循环卡死和 Bash 已退出后的管道孤儿。相同流程其他轮为约 8–11 秒；具体额外耗时来源尚未确定。
+- [x] 证明独立清理缺陷：原 `subprocess.run` 超时后子进程仍存活；候选私有进程组清理通过，但复审又证明启动窗口的 SIGINT 可逃过清理。两者均保留负例，不将清理缺口当成原 15 秒耗尽的根因。
+- [x] 比较提前结束验收后空轮询、消除 banner 重复状态写：减少 Python 启动，但同环境计时没有证明改善原超时；不据猜测修改产品运行时。
+- [x] 首版候选由正式入口定向运行：loop-daily 33 项、harness 10 项、isolate-cleanup 2 项通过，退出 0、无 SKIP、清理完成；此结果不替代正在补齐启动取消窗口的最终候选验收。
+- [x] 最终候选补齐 SIGINT/SIGTERM 启动、通信与清理期间的取消回归，以及 EPERM 下进程检查损坏输出的失败语义。首版候选在新增的启动中断、损坏检查输出共 6 个子场景失败；修订后 8/8 项通过、0 SKIP，独立只读复审无阻止项。原 15 秒、非零退出和清理失败语义保留，无关进程保持存活，两种旧 signal handler 均恢复。
+- [x] 最终候选正式目标通过：loop-daily 36 项、harness 10 项、isolate-cleanup 2 项；quick 严格模式 5/5 检查通过且 0 SKIP。两份报告均退出 0、无缺项、清理完成。
+- [x] 对最终候选运行 full：56/56 检查齐全，54 pass、1 pass_with_skips、1 keys report，退出 0、无缺项、清理完成。唯一 SKIP 为隔离 HOME 的两项真实安装探针；原 15 秒下 loop-daily 36 项及四工具/headless 集成均通过。原失败证据继续保留，不将本轮通过当作其额外耗时已定因。
+- [x] 真实 HOME 补验 `python3 tests/watchdog-deploy-audit.py -q`：32/32 通过、0 SKIP，关闭隔离安装探针覆盖缺口；严格 quick 中真实 Swift/AppKit typecheck 也通过且 0 SKIP。未安装、重启服务或调用模型。
+- [ ] 提交前由 pre-commit 再次强制运行 full；提交后以完整 SHA 核对远端，不用较早结果替代。
+- [ ] 推送后核对新完整 SHA 的远端 CI、完整检查、跳过边界及清理结果。
+
+本轮持久证据位于 `~/.codingkeeper/verification/2026-12-04-final-closure/`（旧 SHA full、CI、私有负例与性能对照）及 `~/.codingkeeper/verification/2026-12-04-loop-fixture-cleanup/`（新候选正式验收）。真实模型、在线 provider、桌面 GUI 和长驻服务重新加载仍未作为本轮验收结论。
 
 ## 验证记录
 
