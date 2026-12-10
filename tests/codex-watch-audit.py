@@ -30,6 +30,14 @@ class CodexDiscoveryTests(unittest.TestCase):
                     if not k.startswith(('CODEXC_', 'CODEX_', 'TMUX'))}
         self.env.update(HOME=str(self.home), CODEX_HOME=str(self.home),
                         CODEXC_NOTIFY='0', CODEXC_LOOP_NOTIFY='0')
+        binaries = self.world / 'bin'
+        binaries.mkdir()
+        self.open_file_fixture = self.world / 'open-files'
+        self.open_file_fixture.write_text('n' + str(self.parent) + '\n')
+        lsof = binaries / 'lsof'
+        lsof.write_text('#!/bin/sh\ncat ' + shlex.quote(str(self.open_file_fixture)) + '\n')
+        lsof.chmod(0o755)
+        self.env['PATH'] = str(binaries) + os.pathsep + self.env['PATH']
         self.process = None
         self.output = None
 
@@ -53,9 +61,20 @@ class CodexDiscoveryTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def discover(self, lane, open_files=()):
+    def discover(self, lane, open_files=None, *, managed=False, state_exists=False):
         # All external process/tmux probes are fixtures, never the user server.
+        if open_files is None:
+            open_files = [self.parent]
         files = '\n'.join('n' + str(path) for path in open_files)
+        self.open_file_fixture.write_text(files + '\n')
+        environment = dict(self.env)
+        if managed:
+            environment.update(CODEXC_TOOL='codex', CK_SESSION_BINDING_SCRIPT=str(ROOT / 'ck-session.py'),
+                              CK_PROVIDER_GENERATION='a' * 32)
+            if state_exists:
+                directory = self.world / '.codingkeeper'
+                directory.mkdir(exist_ok=True)
+                (directory / 'session-1.json').write_text('{}')
         stub = ('\ntmux() { case "$*" in *pane_current_path*) printf %s "$PWD";; '
                 '*) printf 999999999;; esac; }\n'
                 'pgrep() { :; }\n'
@@ -64,12 +83,14 @@ class CodexDiscoveryTests(unittest.TestCase):
         function = 'watcher_find_rollout' if lane == 'watcher' else 'find_rollout'
         result = subprocess.run(['bash', '-c', source + stub + function + ' "%1"; :',
                                  str(ROOT / ('codexc' if lane == 'watcher' else 'codexc-loop'))],
-                                cwd=self.world, env=self.env, text=True, capture_output=True, timeout=15)
+                                cwd=self.world, env=environment, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def test_watcher_directory_fallback_ignores_newer_subagent(self):
-        self.assertEqual(self.discover('watcher'), str(self.parent))
+    def test_pane_without_open_file_proof_rejects_unique_project_history(self):
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, []), '')
 
     def test_watcher_open_files_ignore_newer_subagent(self):
         self.assertEqual(self.discover('watcher', [self.parent, self.child]), str(self.parent))
@@ -79,13 +100,35 @@ class CodexDiscoveryTests(unittest.TestCase):
 
     def test_open_files_from_other_project_cannot_win(self):
         other = self.rollout('other', 'cli', 3, cwd=self.world / 'other')
-        self.assertEqual(self.discover('watcher', [other, self.child]), str(self.parent))
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, [other, self.child]), '')
+                self.assertEqual(self.discover(lane, [other, self.parent, self.child]), str(self.parent))
 
     def test_child_only_never_becomes_the_main_thread(self):
         self.parent.unlink()
         for lane in ('watcher', 'loop'):
             with self.subTest(lane=lane):
                 self.assertEqual(self.discover(lane, [self.child]), '')
+
+    def test_launcher_persists_binding_before_publishing_pane_owner(self):
+        launcher = (ROOT / 'codexc').read_text()
+        prepare = launcher.index('prepare codex "$PANE"')
+        owner = launcher.index('set-option -p -t "$PANE" @codexc_owner')
+        self.assertLess(prepare, owner)
+        self.assertIn('could not establish a safe Codex pane/session binding', launcher)
+        self.assertIn('exit 1', launcher[prepare:owner])
+
+    def test_managed_codex_without_binding_state_requires_open_file_proof(self):
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, managed=True), str(self.parent))
+                self.assertEqual(self.discover(lane, [], managed=True), '')
+
+    def test_managed_codex_with_binding_state_never_falls_back(self):
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, managed=True, state_exists=True), '')
 
     def test_same_project_multiple_main_sessions_fail_closed(self):
         # cwd alone cannot tell which app-server thread belongs to this pane.
@@ -94,7 +137,7 @@ class CodexDiscoveryTests(unittest.TestCase):
         for lane in ('watcher', 'loop'):
             with self.subTest(lane=lane):
                 self.assertEqual(self.discover(lane, [self.parent, sibling]), '')
-                self.assertEqual(self.discover(lane), '')
+                self.assertEqual(self.discover(lane, []), '')
 
     def test_stale_history_plus_current_main_still_fails_closed(self):
         # A project's old main rollout can remain beside a new one indefinitely.
@@ -102,11 +145,12 @@ class CodexDiscoveryTests(unittest.TestCase):
         old = time.time() - 2 * 86400
         os.utime(self.parent, (old, old))
         current = self.rollout('current', 'vscode', 20)
-        # The unattended loop has no pane/thread identity and must stay
-        # fail-closed.  The interactive watcher already applies its separate
-        # 300-second activity fallback and may select the fresh candidate.
-        self.assertEqual(self.discover('loop'), '')
-        self.assertEqual(self.discover('watcher'), str(current))
+        # Age cannot distinguish an old inactive thread from a long-running
+        # pane. Directory fallback must reject ambiguity BEFORE age filtering.
+        # An explicit open-file candidate can still prove the current thread.
+        self.assertEqual(self.discover('loop', []), '')
+        self.assertEqual(self.discover('watcher', []), '')
+        self.assertEqual(self.discover('watcher', [current]), str(current))
 
     def test_legacy_header_and_symlinked_cwd_still_match(self):
         alias = self.world / 'project-alias'
@@ -123,14 +167,16 @@ class CodexDiscoveryTests(unittest.TestCase):
         outside = self.world / 'outside.jsonl'
         outside.write_text(self.parent.read_text())
         self.assertEqual(self.discover('watcher', [outside, self.sessions / 'fifo.jsonl',
-                                                 self.sessions / 'link.jsonl']), str(self.parent))
+                                                 self.sessions / 'link.jsonl']), '')
         self.assertEqual(self.discover('loop'), str(self.parent))
 
-    def test_old_root_stays_available_to_loop_but_not_activity_fallback(self):
+    def test_old_root_remains_available_when_open_file_proves_owner(self):
         old = time.time() - 600
         os.utime(self.parent, (old, old))
-        self.assertEqual(self.discover('loop'), str(self.parent))
-        self.assertEqual(self.discover('watcher'), '')
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane), str(self.parent))
+                self.assertEqual(self.discover(lane, []), '')
 
     def wait_for(self, predicate, message, timeout=8):
         deadline = time.monotonic() + timeout
@@ -167,7 +213,7 @@ WATCHLOG="$PWD/watch.log"
 touch alive
 kill() { [ -f alive ]; }
 pgrep() { :; }
-lsof() { :; }
+lsof() { printf 'n%s\n' "$PWD/home/sessions/2026/11/16/parent.jsonl"; }
 sleep() { command sleep .04; }
 tmux() {
     case "$1" in

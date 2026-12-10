@@ -5,12 +5,22 @@
 #   ./install.sh                install codexc + codexc-daily (no tmux changes)
 #   ./install.sh --with-tmux    ALSO replace ~/.tmux.conf with this repo's
 #                               config (existing file is backed up first).
-#                               Skip if you already have your own tmux setup —
-#                               the lines to merge manually are shown below.
+#   ./install.sh --no-desktop   Install CLI links without building/replacing the
+#                               menu-bar binary (safe while it is running).
+# Unknown options are rejected; the two supported options may be combined.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CODEX_BIN_DIR="$HOME/.codex/bin"
+WITH_TMUX=0
+BUILD_DESKTOP=1
+for option in "$@"; do
+    case "$option" in
+        --with-tmux) WITH_TMUX=1 ;;
+        --no-desktop) BUILD_DESKTOP=0 ;;
+        *) echo "install: unknown option: $option" >&2; exit 2 ;;
+    esac
+done
 
 link() {  # link <src> <dest>
     local src="$1" dest="$2" stamp backup suffix
@@ -46,12 +56,16 @@ link "$HERE/ck-config.py" "$CODEX_BIN_DIR/ck-config.py"
 link "$HERE/ck-window.py" "$CODEX_BIN_DIR/ck-window.py"
 link "$HERE/ck-leaf.py" "$CODEX_BIN_DIR/ck-leaf.py"
 link "$HERE/ck-zcode-session.py" "$CODEX_BIN_DIR/ck-zcode-session.py"
+link "$HERE/ck-zcode-cleanup.py" "$CODEX_BIN_DIR/ck-zcode-cleanup.py"
 link "$HERE/ck-dsh-session.py" "$CODEX_BIN_DIR/ck-dsh-session.py"
 link "$HERE/ck-prompts.py" "$CODEX_BIN_DIR/ck-prompts.py"
 link "$HERE/ck-leaves.py" "$CODEX_BIN_DIR/ck-leaves.py"
 link "$HERE/ck-review-process.py" "$CODEX_BIN_DIR/ck-review-process.py"
 link "$HERE/ck-watch-tools.sh" "$CODEX_BIN_DIR/ck-watch-tools.sh"
 link "$HERE/ck-watcher.py" "$CODEX_BIN_DIR/ck-watcher.py"
+link "$HERE/ck-codex-rpc.py" "$CODEX_BIN_DIR/ck-codex-rpc.py"
+link "$HERE/ck-session.py" "$CODEX_BIN_DIR/ck-session.py"
+link "$HERE/ck-usage.py" "$CODEX_BIN_DIR/ck-usage.py"
 link "$HERE/ck-provider.py" "$CODEX_BIN_DIR/ck-provider.py"
 link "$HERE/ck-tool-supervisor.py" "$CODEX_BIN_DIR/ck-tool-supervisor.py"
 link "$HERE/ck-night-loop.py" "$CODEX_BIN_DIR/ck-night-loop.py"
@@ -69,7 +83,9 @@ link "$HERE/sync-prefix2.sh" "$CODEX_BIN_DIR/sync-prefix2.sh"
 
 echo
 echo "==== desktop menubar (可选, 需 swiftc) ===="
-if command -v swiftc >/dev/null 2>&1 && [ -f "$HERE/desktop/CodingKeeperBar.swift" ]; then
+if [ "$BUILD_DESKTOP" = "0" ]; then
+    echo "  desktop build skipped by request; existing binary left untouched"
+elif command -v swiftc >/dev/null 2>&1 && [ -f "$HERE/desktop/CodingKeeperBar.swift" ]; then
     mkdir -p "$HOME/.codingkeeper/bin"
     swiftc -O -o "$HOME/.codingkeeper/bin/CodingKeeperBar" "$HERE/desktop/CodingKeeperBar.swift" 2>/dev/null \
         && echo "  built: $HOME/.codingkeeper/bin/CodingKeeperBar (启动: 直接运行该文件)" \
@@ -127,7 +143,7 @@ fi
 
 echo
 echo "==== tmux config (optional) ===="
-if [ "${1:-}" = "--with-tmux" ]; then
+if [ "$WITH_TMUX" = "1" ]; then
     link "$HERE/tmux.conf" "$HOME/.tmux.conf"
     echo "  note: run 'tmux source-file ~/.tmux.conf' (or restart tmux) to apply."
 else

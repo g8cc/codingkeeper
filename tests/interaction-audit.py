@@ -20,7 +20,13 @@ class InteractionAudit(unittest.TestCase):
         (self.state / 'queue.md').write_text('## ready\n- [ ] first task\n- [ ] second task\n')
         self.bin = self.world / 'bin'; self.bin.mkdir()
         ps = self.bin / 'ps'
-        ps.write_text('#!/bin/bash\nprintf "%s\\n" "${CK_FAKE_BIRTH:-fixture birth}"\n')
+        ps.write_text('''#!/bin/bash
+birth="${CK_FAKE_BIRTH:-Mon Jan 2 03:04:05 2006}"
+case "$*" in
+  *stat=*) printf '%s S\\n' "$birth" ;;
+  *) printf '%s\\n' "$birth" ;;
+esac
+''')
         ps.chmod(0o755)
         self.env = {**os.environ, 'HOME': str(self.world / 'home'),
                     'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
@@ -114,6 +120,9 @@ wait
         self.assertIn('worker_rc=125', result.stdout)
         self.assertTrue((self.world / 'started').exists())
         self.assertFalse((self.world / 'escaped').exists())
+        rows = [json.loads(line) for line in (self.state / 'usage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['status'], rows[0]['exit_code']), ('cancelled', 125))
 
     def test_daily_rescue_checks_the_target_project_interaction(self):
         self.begin()

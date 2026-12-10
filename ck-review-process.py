@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Create and reap only process groups launched by this runner's private registry."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -100,9 +101,21 @@ def main():
                 except (OSError, subprocess.SubprocessError):
                     same_owner = False
                 if not same_owner:
-                    # EXIT traps cannot run after SIGKILL. The supervisor stays
-                    # in the owned group and kills itself and every member of its process group.
-                    os.killpg(pid, signal.SIGKILL)
+                    # SIGKILL cannot run the runner's EXIT trap or our finally
+                    # blocks. Retire only this supervisor's registration before
+                    # killing the group; siblings may still have a live owner.
+                    try:
+                        path.unlink(missing_ok=True)
+                        try:
+                            path.parent.rmdir()
+                        except OSError as error:
+                            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                                raise
+                    except OSError as error:
+                        print('owned process registration cleanup deferred: ' + str(error),
+                              file=sys.stderr, flush=True)
+                    finally:
+                        os.killpg(pid, signal.SIGKILL)
                 next_check = time.monotonic() + 1
             time.sleep(.05)
         rc = child.wait()

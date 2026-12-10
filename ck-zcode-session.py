@@ -195,9 +195,15 @@ def cli_environment(cjs, base=None):
     return env
 
 
-def capture(path, out, err, resumed, command):
+def capture(path, out, err, resumed, command, disposable=None):
     pending = Path(str(path) + '.retry')
     root = resumed
+    cleanup = None
+    if disposable is not None:
+        import runpy
+        cleanup = runpy.run_path(str(Path(__file__).resolve().with_name('ck-zcode-cleanup.py')))
+        if disposable not in cleanup['KINDS']:
+            raise ValueError('invalid disposable capture kind')
 
     def remember(record):
         nonlocal root
@@ -209,33 +215,40 @@ def capture(path, out, err, resumed, command):
         if not root:
             # Save before the model finishes: timeout/SIGKILL must not cause
             # the next attempt to allocate another conversation.
-            write_session(pending, sid)
+            if cleanup is None:
+                write_session(pending, sid)
+            else:
+                cleanup['register_disposable'](sid, disposable, process.pid)
             root = sid
 
     with out.open('wb') as stdout, err.open('wb') as stderr:
         env = cli_environment(command[1]) if len(command) > 1 and Path(command[0]).name == 'node' else None
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
-        offset, buffer = 0, b''
-        with out.open('rb') as source:
-            while True:
-                chunk = source.read(64 * 1024)
-                offset += len(chunk)
-                if offset > LIMIT or err.stat().st_size > LIMIT:
-                    process.kill()
-                    process.wait()
-                    raise ValueError('response exceeds 16 MiB')
-                buffer += chunk
-                while b'\n' in buffer:
-                    line, buffer = buffer.split(b'\n', 1)
-                    try:
-                        remember(json.loads(line))
-                    except (ValueError, RecursionError):
-                        continue
-                if process.poll() is not None and not chunk:
-                    break
-                if not chunk:
-                    time.sleep(0.05)
-        rc = process.wait()
+        try:
+            offset, buffer = 0, b''
+            with out.open('rb') as source:
+                while True:
+                    chunk = source.read(64 * 1024)
+                    offset += len(chunk)
+                    if offset > LIMIT or err.stat().st_size > LIMIT:
+                        raise ValueError('response exceeds 16 MiB')
+                    buffer += chunk
+                    while b'\n' in buffer:
+                        line, buffer = buffer.split(b'\n', 1)
+                        try:
+                            remember(json.loads(line))
+                        except (ValueError, RecursionError):
+                            continue
+                    if process.poll() is not None and not chunk:
+                        break
+                    if not chunk:
+                        time.sleep(0.05)
+            rc = process.wait()
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            raise
     # Pretty JSON and an unterminated last event are also accepted.
     for record in records(read_output(out)):
         remember(record)
@@ -280,6 +293,9 @@ def main():
         if not args:
             raise ValueError('exec requires a CLI command')
         os.execvpe(args[0], args, cli_environment(session))
+    if action == 'capture-disposable':
+        out, err, *command = args
+        return capture(Path(out + '.session'), Path(out), Path(err), '', command, session)
     path = Path(session)
     if action == 'select':
         sid = saved(path) or saved(Path(session + '.retry'))

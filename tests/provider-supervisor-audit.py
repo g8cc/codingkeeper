@@ -2,6 +2,7 @@
 """Provider handoff through private fake CLIs and tmux; never calls a model."""
 import json
 import os
+import importlib.util
 from pathlib import Path
 import pty
 import select
@@ -118,7 +119,7 @@ signal.signal(signal.SIGHUP,stop)
 while True:time.sleep(.05)
 ''')
         code = r'''#!PYTHON
-import json,os,signal,sqlite3,subprocess,sys,time
+import json,os,signal,socket,sqlite3,subprocess,sys,time
 from contextlib import closing
 from pathlib import Path
 w=Path(os.environ['AUDIT_WORLD'])
@@ -126,7 +127,33 @@ def record(row):
  with (w/'processes.jsonl').open('a') as f: f.write(json.dumps(row)+'\n')
 if '--help' in sys.argv:
  record({'kind':'probe','argv':sys.argv[1:]})
- print('--no-daemon --standalone --resume --session --session-id --continue --param --data');sys.exit(0)
+ print('--no-daemon --standalone --resume --session --session-id --continue --param --data' + (' --remote' if os.environ.get('AUDIT_NATIVE_TRANSPORT') else ''));sys.exit(0)
+if sys.argv[1:2] == ['app-server']:
+ path=sys.argv[sys.argv.index('--listen')+1].removeprefix('unix://')
+ settings=(Path(os.environ['CODEX_HOME'])/'config.toml').read_text()
+ version='new' if 'https://new.invalid' in settings else 'old'
+ record({'kind':'native-start','pid':os.getpid(),'backend':version,'socket':path})
+ if (w/'fail-native-restart').exists():sys.exit(9)
+ server=socket.socket(socket.AF_UNIX);server.bind(path);server.listen(5);server.settimeout(.05)
+ stopped=False
+ def native_stop(*args):
+  global stopped
+  stopped=True
+ for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,native_stop)
+ try:
+  while not stopped:
+   try:connection,_=server.accept()
+   except socket.timeout:continue
+   with connection:connection.sendall(version.encode())
+ finally:
+  server.close();Path(path).unlink(missing_ok=True)
+  record({'kind':'native-stop','pid':os.getpid()})
+ sys.exit(0)
+backend=None
+if '--remote' in sys.argv:
+ path=sys.argv[sys.argv.index('--remote')+1].removeprefix('unix://')
+ with socket.socket(socket.AF_UNIX) as connection:
+  connection.settimeout(3);connection.connect(path);backend=connection.recv(4096).decode()
 if len(sys.argv)>1 and sys.argv[1]=='api':
  if '/openapi.json' in sys.argv:
   print(json.dumps({'paths':{'/api/session/{sessionID}/model':{'post':{'operationId':'session.switchModel'}}}}))
@@ -146,11 +173,13 @@ if len(sys.argv)>1 and sys.argv[1]=='api':
   sys.exit(0)
  sys.exit(2)
 child=subprocess.Popen([sys.executable,str(w/'child.py')])
+session_source=os.environ.get('AUDIT_SESSION_SOURCE')
+session_handle=open(session_source,'rb') if session_source else None
 def stop(signum,frame):
  record({'kind':'stop','pid':os.getpid(),'signal':signum})
  raise SystemExit(0)
 signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
-record({'kind':'start','pid':os.getpid(),'child':child.pid,'argv':sys.argv[1:]})
+record({'kind':'start','pid':os.getpid(),'child':child.pid,'argv':sys.argv[1:],'backend':backend})
 print('Ask Codex to do anything\nctrl+p commands',flush=True)
 while True:
  if (w/'exit-cli').exists():
@@ -248,17 +277,26 @@ while True:
                 conn.execute('INSERT INTO session_v2 VALUES (?,?,?,?)',
                              (SESSION, str(project), 1, json.dumps({'providerID': 'persisted-old', 'id': 'old-model'})))
             self.session_source = SESSION
+            self.environment['AUDIT_SESSION_SOURCE'] = str(path)
             return SESSION
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(row) + '\n')
         self.session_source = str(path)
+        self.environment['AUDIT_SESSION_SOURCE'] = str(path)
         return str(path)
 
-    def start(self, tool='codex', args=()):
+    def start(self, tool='codex', args=(), pin_opencode=True, pin_native_session=True):
         self.configure(tool)
         self.source(tool)
+        if tool == 'opencode' and pin_opencode and not any(
+                value in ('--session', '-s') or value.startswith(('--session=', '-s=')) for value in args):
+            args = ('--session', SESSION, *args)
+        if tool in ('claude', 'pi') and pin_native_session and not any(
+                value in ('--session-id', '--session', '--resume', '-r', '--continue', '-c') or
+                value.startswith(('--session-id=', '--session=', '--resume=')) for value in args):
+            args = ('--session-id', SESSION, *args)
         self.output = (self.world / 'supervisor.log').open('w')
-        self.process = subprocess.Popen([sys.executable, str(SUPERVISOR), tool, '%17', self.owner,
+        self.process = subprocess.Popen([sys.executable, str(getattr(self, 'supervisor_entry', SUPERVISOR)), tool, '%17', self.owner,
                                          '--', str(self.bin / tool), *args, ORIGINAL_PROMPT],
                                         cwd=self.project, env=self.environment, stdout=self.output,
                                         stderr=subprocess.STDOUT, stdin=subprocess.PIPE, start_new_session=True)
@@ -280,7 +318,10 @@ while True:
         self.assertIsNone(self.process.poll(), (self.world / 'supervisor.log').read_text())
 
     def exercise_recovery(self, tool):
-        self.start(tool)
+        # Bind these fixture sessions explicitly; separate allocator tests below
+        # cover fresh managed panes and ambiguous --continue invocations.
+        args = ('--session-id', SESSION) if tool in ('claude', 'pi') else ()
+        self.start(tool, args=args)
         previous = self.starts()[0]
         self.event()
         self.unchanged()
@@ -309,8 +350,96 @@ while True:
         evidence = (self.world / 'supervisor.log').read_text() + (state.read_text() if state.exists() else '')
         self.assertNotIn(SECRET, evidence)
 
+    def test_owned_cli_reaping_is_bounded_when_kernel_never_reports_exit(self):
+        spec = importlib.util.spec_from_file_location('ck_supervisor_bounded_stop', SUPERVISOR)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        def unreaped(pid, options):
+            self.assertEqual(pid, 424242)
+            self.assertEqual(options, os.WNOHANG, 'stopping an owned CLI must never block in waitpid')
+            return 0, 0
+        with patch.object(module.os, 'killpg'), patch.object(module.os, 'waitpid', side_effect=unreaped), \
+                patch.object(module.time, 'sleep'), patch.object(module.time, 'monotonic', side_effect=[0, 4]):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                module.stop(424242)
+
+    def test_stop_failure_still_removes_owned_supervisor_state(self):
+        launcher = self.world / 'supervisor-stop-failure.py'
+        launcher.write_text(
+            'import importlib.util,subprocess,sys\n'
+            f'spec=importlib.util.spec_from_file_location("ck_stop_failure",{str(SUPERVISOR)!r})\n'
+            'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n'
+            'real_stop=m.stop\n'
+            'def stop(child):\n'
+            ' real_stop(child)\n'
+            ' raise subprocess.TimeoutExpired("owned CLI did not reap",3)\n'
+            'm.stop=stop\n'
+            'sys.exit(m.main())\n')
+        self.supervisor_entry = launcher
+        self.start()
+        (self.world / 'exit-cli').touch()
+        self.wait_for(lambda: self.process.poll() is not None, 'stop failure left supervisor alive')
+        self.assertNotEqual(self.process.returncode, 0)
+        self.assertFalse((self.project / '.codingkeeper/provider-17.json').exists(),
+                         'failed stop must still remove this supervisor event')
+        self.assertFalse((self.project / '.codingkeeper/provider-supervisor-17.json').exists(),
+                         'failed stop must still remove this supervisor control')
+
     def test_codex_exact_resume_and_owned_tree_replacement(self):
         self.exercise_recovery('codex')
+
+    def test_native_provider_recovery_refreshes_backend_only_after_user_guards(self):
+        self.environment['AUDIT_NATIVE_TRANSPORT'] = '1'
+        self.start(args=('--no-daemon',))
+        first = self.starts()[0]
+        binding = self.project / '.codingkeeper/session-17.json'
+        old_attempt = json.loads(binding.read_text())['attempt']
+        native_starts = lambda: [row for row in self.records() if row.get('kind') == 'native-start']
+        self.assertEqual(first['backend'], 'old')
+        (self.world / 'busy').touch()
+        self.event()
+        self.configure(endpoint='new')
+        self.unchanged()
+        self.assertEqual(len(native_starts()), 1, 'busy panes must keep their current native server')
+        halt = self.project / '.codingkeeper/loop.halt'
+        halt.write_text('manual stop')
+        (self.world / 'busy').unlink()
+        self.unchanged()
+        self.assertEqual(len(native_starts()), 1, 'a manual halt must not restart the native backend')
+        halt.unlink()
+        self.wait_for(lambda: len(self.starts()) == 2, 'native exact-session resume never started')
+        resumed = self.starts()[1]
+        self.assertEqual(resumed['backend'], 'new', 'resume reconnected to cached provider settings')
+        self.assertIn(SESSION, resumed['argv'])
+        self.assertIn('continue', resumed['argv'])
+        self.assertNotIn(ORIGINAL_PROMPT, resumed['argv'])
+        self.assertNotEqual(old_attempt, json.loads(binding.read_text())['attempt'])
+        self.assertEqual(len(native_starts()), 2)
+        old_native = native_starts()[0]
+        self.wait_for(lambda: not live_processes({old_native['pid'], first['pid'], first['child']}),
+                      'old native server or CLI tree survived recovery')
+        self.assertFalse(Path(old_native['socket']).exists())
+        self.unchanged(2)
+
+    def test_native_recovery_start_failure_cleans_up_without_spawning_a_stale_resume(self):
+        self.environment['AUDIT_NATIVE_TRANSPORT'] = '1'
+        self.start(args=('--no-daemon',))
+        self.event()
+        (self.world / 'fail-native-restart').touch()
+        self.configure(endpoint='new')
+        self.wait_for(lambda: self.process.poll() is not None,
+                      'failed replacement backend did not terminate boundedly')
+        self.assertEqual(self.process.returncode, 1)
+        self.assertEqual(len(self.starts()), 1, 'a stale backend must not launch another TUI')
+        native = [row for row in self.records() if row.get('kind') == 'native-start']
+        self.assertEqual(len(native), 2)
+        self.assertFalse(live_processes({row['pid'] for row in native}))
+        self.assertTrue(all(not Path(row['socket']).exists() for row in native))
+        self.assertFalse((self.project / '.codingkeeper/provider-supervisor-17.json').exists())
+        self.assertFalse((self.project / '.codingkeeper/provider-17.json').exists())
+        log = (self.world / 'supervisor.log').read_text()
+        self.assertNotIn('Bad file descriptor', log)
+        self.assertNotIn(SECRET, log)
 
     def test_claude_exact_resume_and_owned_tree_replacement(self):
         self.exercise_recovery('claude')
@@ -476,6 +605,138 @@ while True:
         self.assertEqual(self.process.wait(timeout=5), 23)
         self.assertEqual(len(self.starts()), 1)
 
+    def test_opencode_new_tui_gets_a_pane_owned_id_before_launch(self):
+        self.start('opencode', pin_opencode=False)
+        first = self.starts()[0]
+        args = first['argv']
+        self.assertIn('--session', args)
+        session_id = args[args.index('--session') + 1]
+        self.assertRegex(session_id, r'^ses_[A-Za-z0-9_-]{16,}$')
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        self.assertEqual(control.get('session_id'), session_id)
+        event_path = self.project / '.codingkeeper/provider-17.json'
+        before = event_path.read_bytes()
+        self.event('provider event from a different project session', source='ses_wrong_session')
+        self.assertEqual(event_path.read_bytes(), before,
+                         'a non-bound OpenCode session must not change pane event state')
+
+    def test_claude_and_pi_noninteractive_commands_do_not_allocate_tui_sessions(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ck_native_session_probe', SUPERVISOR)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for tool in ('claude', 'pi'):
+            with self.subTest(tool=tool):
+                self.assertEqual(module.native_session(tool, [tool, '--print', 'one shot'], str(self.project)), ('', False))
+
+    def test_claude_fresh_managed_tui_gets_a_supervisor_owned_session_id(self):
+        self.start('claude', pin_native_session=False)
+        args = self.starts()[0]['argv']
+        self.assertIn('--session-id', args)
+        session_id = args[args.index('--session-id') + 1]
+        self.assertRegex(session_id, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        self.assertEqual(control.get('session_id'), session_id)
+        self.assertTrue(control.get('session_pending'))
+
+    def test_pi_fresh_managed_tui_gets_a_supervisor_owned_session_id(self):
+        self.start('pi', pin_native_session=False)
+        args = self.starts()[0]['argv']
+        self.assertIn('--session-id', args)
+        session_id = args[args.index('--session-id') + 1]
+        self.assertRegex(session_id, r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        self.assertEqual(control.get('session_id'), session_id)
+        self.assertTrue(control.get('session_pending'))
+
+    def assert_ambiguous_continue_unbound(self, tool):
+        self.start(tool, args=('--continue',), pin_native_session=False)
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        self.assertNotIn('session_id', control)
+        event_path = self.project / '.codingkeeper/provider-17.json'
+        before = event_path.read_bytes()
+        self.event('ambiguous continued session must remain unbound')
+        self.assertEqual(event_path.read_bytes(), before)
+
+    def assert_native_event_is_bound(self, tool):
+        self.start(tool)
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        session_id = control['session_id']
+        if tool == 'claude':
+            directory = self.home / '.claude/projects' / str(self.project).replace('/', '-').replace('.', '-')
+            row = {'type': 'user', 'sessionId': session_id, 'cwd': str(self.project),
+                   'message': {'role': 'user', 'content': 'task'}}
+            mismatch = dict(row, sessionId='wrong-native-session')
+        else:
+            directory = self.home / '.pi/agent/sessions' / ('-' + str(self.project).replace('/', '-') + '-')
+            row = {'type': 'session', 'id': session_id, 'cwd': str(self.project)}
+            mismatch = dict(row, id='wrong-native-session')
+        directory.mkdir(parents=True, exist_ok=True)
+        source = directory / (session_id + '.jsonl')
+        source.write_text(json.dumps(row) + '\n')
+        wrong = directory / 'wrong-session.jsonl'
+        wrong.write_text(json.dumps(mismatch) + '\n')
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ck_supervisor_event_probe', SUPERVISOR)
+        supervisor_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor_module)
+        with patch.dict(os.environ, self.environment):
+            self.assertEqual(supervisor_module._native_session_file_id(tool, str(source), str(self.project)), session_id)
+            self.assertNotEqual(supervisor_module._native_session_file_id(tool, str(wrong), str(self.project)), session_id)
+        event_path = self.project / '.codingkeeper/provider-17.json'
+        before = event_path.read_bytes()
+        self.event('wrong session must not mutate the bound pane event', source=str(wrong))
+        self.assertEqual(event_path.read_bytes(), before)
+        self.event('usage limit exhausted on the exact bound session', source=str(source), token='exact-event')
+        self.configure(tool, 'new')
+        self.wait_for(lambda: len(self.starts()) == 2,
+                      tool + ' exact bound session was not resumed; event=' +
+                      (event_path.read_text() if event_path.exists() else '<missing>') +
+                      '; control=' + (self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        resumed = self.starts()[1]['argv']
+        if tool == 'pi':
+            self.assertTrue(any(session_id in value for value in resumed), resumed)
+        else:
+            self.assertIn(session_id, resumed)
+        self.assertIn('continue', resumed)
+
+    def test_claude_provider_events_require_the_bound_session_id(self):
+        self.assert_native_event_is_bound('claude')
+
+    def test_pi_provider_events_require_the_bound_session_id(self):
+        self.assert_native_event_is_bound('pi')
+
+    def test_ambiguous_claude_continue_cannot_publish_a_session_event(self):
+        self.assert_ambiguous_continue_unbound('claude')
+
+    def test_ambiguous_pi_continue_cannot_publish_a_session_event(self):
+        self.assert_ambiguous_continue_unbound('pi')
+
+    def test_opencode_session_allocator_skips_non_tui_commands_and_ambiguous_continue(self):
+        spec = importlib.util.spec_from_file_location('ck_opencode_session_probe', SUPERVISOR)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.opencode_session(['opencode', 'session', 'list']), ('', False))
+        self.assertEqual(module.opencode_session(['opencode', '--help']), ('', False))
+        self.assertEqual(module.opencode_session(['opencode', '--continue']), ('', False))
+        self.assertEqual(module.opencode_session(['opencode', '--session', 'ses_explicit']),
+                         ('ses_explicit', False))
+        session_id, created = module.opencode_session(['opencode'])
+        self.assertTrue(created)
+        self.assertRegex(session_id, r'^ses_[0-9a-f]{32}$')
+
+    def test_opencode_continue_without_exact_id_fails_closed(self):
+        self.start('opencode', args=('--continue',), pin_opencode=False)
+        args = self.starts()[0]['argv']
+        self.assertIn('--continue', args)
+        self.assertNotIn('--session', args)
+        control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
+        self.assertNotIn('session_id', control)
+        event_path = self.project / '.codingkeeper/provider-17.json'
+        before = event_path.read_bytes()
+        self.event('cannot attribute this event to the exact continued session')
+        self.assertEqual(event_path.read_bytes(), before)
+
     def test_sigterm_reaps_owned_cli_and_descendant(self):
         self.start()
         first = self.starts()[0]
@@ -576,7 +837,7 @@ while True:
                 'error': {'message': 'usage limit exhausted'}}
             with closing(sqlite3.connect(self.opencode_directory() / 'opencode.db')) as conn, conn:
                 conn.execute('INSERT INTO session_message VALUES (?,?,?,?)',
-                             (SESSION, 'assistant', 2 if clean else 1, json.dumps(row)))
+                             (self.session_source, 'assistant', 2 if clean else 1, json.dumps(row)))
             return
         with Path(self.session_source).open('a') as output:
             output.write(json.dumps(row) + '\n')
@@ -589,13 +850,13 @@ while True:
             with closing(sqlite3.connect(database)) as conn:
                 rows = conn.execute(
                     'SELECT type,seq,data FROM session_message WHERE session_id=? ORDER BY seq',
-                    (SESSION,)).fetchall()
+                    (self.session_source,)).fetchall()
         except sqlite3.Error as error:
             rows = ['sqlite error: ' + str(error)]
         command = '. "$1/ck-watch-tools.sh"; OPENCODE_DIR="$2"; ck_tool_snapshot opencode "$3"'
         try:
             result = subprocess.run(['/bin/bash', '-c', command, 'provider-audit', str(ROOT),
-                                     str(directory), SESSION], env=self.environment,
+                                     str(directory), self.session_source], env=self.environment,
                                     text=True, capture_output=True, timeout=5)
             snapshot = {'returncode': result.returncode, 'stdout': result.stdout.strip(),
                         'stderr': result.stderr.strip()}
@@ -611,7 +872,7 @@ while True:
             with closing(sqlite3.connect(database)) as conn:
                 return conn.execute(
                     'SELECT type,seq,data FROM session_message WHERE session_id=? AND type=\'assistant\' ORDER BY seq DESC LIMIT 1',
-                    (SESSION,)).fetchone()
+                    (self.session_source,)).fetchone()
         except sqlite3.Error as error:
             return ('sqlite error', str(error))
 
@@ -626,7 +887,7 @@ while True:
             f'real_python={real_python!r}\n'
             'if len(sys.argv) > 1 and sys.argv[1].endswith("ck-watcher.py"):\n'
             '    with open(os.environ["AUDIT_WATCHER_ENV_PATH"], "w") as output:\n'
-            '        json.dump({key:os.environ.get(key) for key in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME")}, output)\n'
+            '        json.dump({key:os.environ.get(key) for key in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME", "CK_PROVIDER_GENERATION")}, output)\n'
             'os.execv(real_python, [real_python, *sys.argv[1:]])\n')
         wrapper.chmod(0o755)
         self.environment['AUDIT_WATCHER_ENV_PATH'] = str(marker)
@@ -649,7 +910,9 @@ while True:
             'import os,sys,time\n'
             'from pathlib import Path\n'
             f'entered=Path({str(entered)!r}); release=Path({str(release)!r})\n'
-            f'if (len(sys.argv)==5 and sys.argv[1:4]==["-", {tool!r}, {self.session_source!r}]\n'
+            f'expected_source = (sys.argv[3].startswith("ses_") if {tool!r} == "opencode" and len(sys.argv) == 5 '
+            f'else len(sys.argv) == 5 and sys.argv[1:4] == ["-", {tool!r}, {self.session_source!r}])\n'
+            f'if (expected_source and len(sys.argv)==5 and sys.argv[1:2]==["-"] and sys.argv[2]=={tool!r}\n'
             '        and not entered.exists()):\n'
             '    entered.touch()\n'
             '    deadline=time.monotonic()+15\n'
@@ -734,8 +997,9 @@ while True:
         self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr)
         master, slave = pty.openpty()
         self.output = (self.world / 'supervisor.log').open('w')
+        bound_args = ['--session-id', SESSION] if tool in ('claude', 'pi') else []
         self.process = subprocess.Popen([str(ROOT / 'codexc'), '-n', 'provider-audit', '-T', tool,
-                                         *(['loop'] if loop_wait else ['--no-loop', ORIGINAL_PROMPT])], cwd=self.project,
+                                         *(['loop'] if loop_wait else ['--no-loop', *bound_args, ORIGINAL_PROMPT])], cwd=self.project,
                                         env=self.environment, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True)
         os.close(slave)
@@ -745,6 +1009,20 @@ while True:
             pane = tmux('display-message', '-p', '-t', '=provider-audit:', '#{pane_id}').stdout.strip()
             owner = tmux('show-option', '-p', '-v', '-t', pane, '@codexc_owner').stdout.strip()
             self.assertTrue(pane.startswith('%'), pane)
+            if tool == 'opencode':
+                control_path = self.project / '.codingkeeper' / ('provider-supervisor-' + pane[1:] + '.json')
+                def bound_opencode_id():
+                    try:
+                        return json.loads(control_path.read_text()).get('session_id', '')
+                    except (OSError, ValueError):
+                        return ''
+                self.wait_for(bound_opencode_id, 'OpenCode supervisor did not publish its exact session identity')
+                self.session_source = bound_opencode_id()
+                self.environment['AUDIT_SESSION_SOURCE'] = self.session_source
+                with closing(sqlite3.connect(self.opencode_directory() / 'opencode.db')) as conn, conn:
+                    conn.execute('INSERT INTO session_v2 VALUES (?,?,?,?)',
+                                 (self.session_source, str(self.project), 2,
+                                  json.dumps({'providerID': 'persisted-old', 'id': 'old-model'})))
             watchlog = self.world / 'logs/codexc-watch.log'
             armed = ('main rollout' if tool == 'codex' else
                      f'watcher-{tool}: watcher armed on pane {pane} (historical events skipped)')
@@ -786,6 +1064,11 @@ while True:
                 self.assertEqual(actual, expected,
                                  'OpenCode watcher did not receive the XDG-resolved data directory: ' +
                                  json.dumps(self.watcher_environment_diagnostic(), ensure_ascii=False))
+                control_path = self.project / '.codingkeeper' / ('provider-supervisor-' + pane[1:] + '.json')
+                expected_generation = json.loads(control_path.read_text())['generation']
+                self.assertEqual(self.watcher_environment_diagnostic().get('CK_PROVIDER_GENERATION'),
+                                 expected_generation,
+                                 'detached watcher must use the pane generation, not legacy discovery')
             if loop_wait:
                 self.wait_for(lambda: 'task fed:' in watchlog.read_text(), 'delivery loop did not feed its queued task')
             elif not (watermark_race or snapshot_race):
@@ -816,7 +1099,8 @@ while True:
             self.wait_for(lambda: len(self.starts()) == 2,
                           'watcher did not request automatic ' + tool + ' provider handoff', timeout=12)
             args = self.starts()[1]['argv']
-            self.assertIn(SESSION if tool != 'pi' else self.session_source, args)
+            expected_session = self.session_source if tool in ('pi', 'opencode') else SESSION
+            self.assertIn(expected_session, args)
             self.assertIn('continue', args)
             self.assertNotIn(ORIGINAL_PROMPT, args)
             self.assertEqual(tmux('display-message', '-p', '-t', '=provider-audit:', '#{pane_id}').stdout.strip(), pane)
@@ -824,7 +1108,7 @@ while True:
             if tool == 'opencode':
                 switched = [row for row in self.records() if row.get('kind') == 'model-switch']
                 self.assertEqual(len(switched), 1)
-                self.assertEqual(switched[0]['session'], SESSION)
+                self.assertEqual(switched[0]['session'], self.session_source)
                 self.assertEqual(switched[0]['model'], {'providerID': 'custom', 'id': 'test-model'})
             if loop_wait:
                 self.assertFalse((self.project / '.codingkeeper/loop.halt').exists())

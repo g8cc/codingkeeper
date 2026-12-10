@@ -796,8 +796,9 @@ spawn_watcher() {  # $1=owner pid $2=pane; result in SPAWNED_WATCHER_PID
     (CK_LANE=codexc; . "$SCRIPT_DIR/ck-common.sh"; register_project)
     # The launcher redirects every child descriptor before returning the PID.
     # Only the short-lived Python launcher is captured, never a background shell.
-    SPAWNED_WATCHER_PID="$(CODEXC_TOOL="$CODEXC_TOOL" CODEX_HOME="$CODEX_HOME_DIR" \
-        CODEXC_POLL="$CODEXC_POLL" CODEXC_NOTIFY="$CODEXC_NOTIFY" CODEXC_NOTIFY_SECS="$CODEXC_NOTIFY_SECS" \
+    SPAWNED_WATCHER_PID="$(CODEXC_TOOL="$CODEXC_TOOL" CK_PROVIDER_GENERATION="${CK_PROVIDER_GENERATION:-}" \
+        CODEX_HOME="$CODEX_HOME_DIR" CODEXC_POLL="$CODEXC_POLL" \
+        CODEXC_NOTIFY="$CODEXC_NOTIFY" CODEXC_NOTIFY_SECS="$CODEXC_NOTIFY_SECS" \
         CODEXC_COOLDOWN="$CODEXC_COOLDOWN" CODEXC_MAX_CONTINUES="$CODEXC_MAX_CONTINUES" \
         CODEXC_MESSAGE="$CODEXC_MESSAGE" CODEXC_EXTRA_RE="$CODEXC_EXTRA_RE" \
         CLAUDE_CONFIG_DIR="$CLAUDE_DIR" PI_DIR="$PI_DIR" OPENCODE_DATA_DIR="$OPENCODE_DIR" \
@@ -808,7 +809,17 @@ spawn_watcher() {  # $1=owner pid $2=pane; result in SPAWNED_WATCHER_PID
 # the watcher's rollout discovery: newest sessions/*.jsonl held open inside
 # the pane's process tree (same approach as codexc-loop)
 watcher_find_rollout() {  # $1=pane -> prints path or nothing
-    local pane="$1" root_pids all p newest="" lsof_out
+    local pane="$1" root_pids all p newest="" lsof_out managed_owner managed_project managed_state
+    if [ "${CODEXC_TOOL:-}" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && [ -n "${CK_PROVIDER_GENERATION:-}" ]; then
+        managed_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null || true)"
+        managed_project="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null || true)"
+        [ -n "$managed_owner" ] && [ -n "$managed_project" ] || return 0
+        managed_state="$managed_project/.codingkeeper/session-${pane#%}.json"
+        if [ -e "$managed_state" ]; then
+            python3 "$CK_SESSION_BINDING_SCRIPT" select codex "$pane" "$managed_owner" "$CK_PROVIDER_GENERATION" "$managed_project" 2>/dev/null || true
+            return 0
+        fi
+    fi
     root_pids="$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)"
     [ -n "$root_pids" ] || return 0
     all="$root_pids"
@@ -828,15 +839,11 @@ watcher_find_rollout() {  # $1=pane -> prints path or nothing
     pid_csv="$(printf '%s' "$all" | tr ' ' ',')"
     lsof -Fn -p "$pid_csv" 2>/dev/null | sed -n 's/^n//p' > "$lsof_out"
     # The app-server can hold parent and subagent rollouts in the same process.
-    # cwd alone cannot identify the TUI thread: reject source.subagent on both
-    # the open-file fast path and the directory fallback.
+    # cwd alone cannot identify the TUI thread. Reject child rollouts and
+    # require open-file evidence; a unique history file is not pane identity.
     newest="$(python3 "$SCRIPT_DIR/ck-watcher.py" --codex-rollout \
         "$CODEX_HOME_DIR/sessions" "$PWD" --candidates "$lsof_out")"
     rm -f "$lsof_out"
-    if [ -z "$newest" ]; then
-        newest="$(python3 "$SCRIPT_DIR/ck-watcher.py" --codex-rollout \
-            "$CODEX_HOME_DIR/sessions" "$PWD" --max-age 300)"
-    fi
     [ -n "$newest" ] && printf '%s' "$newest"
 }
 
@@ -1033,6 +1040,18 @@ if [ -n "${TMUX:-}" ]; then
     esac
     PANE="$(tmux display-message -p -t "${TMUX_PANE:-}" '#{pane_id}')"
     [ -n "$PANE" ] || { echo "codexc: tmux pane is unavailable; open a fresh terminal and retry" >&2; exit 1; }
+    # Establish identity before updating the pane options consumed by observers.
+    # A live previous generation must not be silently overwritten or orphaned.
+    CK_PROVIDER_GENERATION="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" || exit 1
+    export CK_PROVIDER_GENERATION
+    export CK_NATIVE_BINDING=1
+    export CK_SESSION_BINDING_SCRIPT="$SCRIPT_DIR/ck-session.py"
+    if [ "$CODEXC_TOOL" = codex ] && [ -x "$CK_SESSION_BINDING_SCRIPT" ]; then
+        python3 "$CK_SESSION_BINDING_SCRIPT" prepare codex "$PANE" "$$" "$CK_PROVIDER_GENERATION" "$(pwd -P)" || {
+            echo "codexc: could not establish a safe Codex pane/session binding" >&2
+            exit 1
+        }
+    fi
     tmux set-option -p -t "$PANE" @codexc_tool "$CODEXC_TOOL"
     tmux set-option -p -t "$PANE" @codexc_project "$(pwd -P)"
     tmux set-option -p -t "$PANE" @codexc_owner "$$"
@@ -1051,8 +1070,6 @@ if [ -n "${TMUX:-}" ]; then
     fi
     # A background watcher must never be started inside command substitution:
     # inherited output pipes otherwise keep the launcher waiting for EOF.
-    CK_PROVIDER_GENERATION="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" || exit 1
-    export CK_PROVIDER_GENERATION
     watcher=""
     if ! spawn_watcher "$$" "$PANE"; then
         echo "codexc: watcher unavailable; see $WATCHLOG" >&2
@@ -1181,7 +1198,7 @@ codex_args=""
 # A long-lived tmux server carries the environment from its first client.
 # Clear supported settings there, then apply this invocation's values explicitly.
 inner_env=""
-for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
+for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_NATIVE_READY_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
     inner_env="$inner_env -u $setting"
 done
 inner="env$inner_env PATH=$(printf '%q' "$PATH") \
@@ -1199,7 +1216,7 @@ CODEXC_AUTO_YES=$(printf '%q' "$CODEXC_AUTO_YES") \
 CODEXC_LOOP=$(printf '%q' "${CODEXC_LOOP:-}") \
 CODEXC_TOOL=$(printf '%q' "$CODEXC_TOOL") \
 CLAUDE_CONFIG_DIR=$(printf '%q' "$CLAUDE_DIR")"
-for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
+for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_NATIVE_READY_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
     if declare -p "$setting" >/dev/null 2>&1; then
         inner="$inner $setting=$(printf '%q' "${!setting}")"
     fi

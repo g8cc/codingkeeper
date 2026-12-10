@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""自动化会话零堆积的源头卫生: 探测/审核不留行, 清扫覆盖全部自动化标题, worker 能自愈死链。"""
+"""自动化会话零堆积的源头卫生: 只回收明确自有 ID, 双库派生物一致, worker 能自愈死链。"""
 import unittest
 from pathlib import Path
 
@@ -13,7 +13,7 @@ class SessionHygieneAudit(unittest.TestCase):
     def test_review_lane_deletes_its_session_rows(self):
         source = self.read('codexc-review-leaf')
         self.assertIn('drop_session_rows', source)
-        self.assertIn('tasks-index', source,
+        self.assertIn('ck-zcode-cleanup.py', source,
                       'sidebar task shells must be deleted alongside session rows')
         self.assertNotIn("'--no-history'", source,
                          'zcode 0.17.1 has no such option; it fails the whole review')
@@ -24,17 +24,20 @@ class SessionHygieneAudit(unittest.TestCase):
         self.assertEqual(len(probe), 1, 'probe invocation must stay unique')
         self.assertNotIn('--no-history', probe[0],
                          'zcode 0.17.1 has no such option; the probe would always fail')
-        self.assertIn("DELETE FROM session WHERE id='$psid'", source)
-        self.assertIn("DELETE FROM tasks WHERE task_id='$psid'", source,
+        self.assertIn('ck-zcode-cleanup.py" request probe "$out"', source)
+        self.assertIn('ck-zcode-cleanup.py" sweep', source)
+        helper = self.read('ck-zcode-cleanup.py')
+        self.assertIn('DELETE FROM session WHERE id=?', helper)
+        self.assertIn('DELETE FROM sidebar.tasks WHERE task_id=?', helper,
                       'probe shell in the sidebar tasks-index must go too')
-        self.assertIn('tasks-index', source.split('cleanup_probe_sessions')[1],
-                      'hourly sweep must also cover the sidebar tasks-index')
 
-    def test_watchdog_sweep_covers_every_automated_title(self):
-        sweep = self.read('burn-watch.sh')
-        for pattern in ("'replyOK'", "'Reply with exactly: OK'", 'Review the single leaf%',
-                        '你是独立%', '[codexc-headless]%'):
-            self.assertIn(pattern, sweep, f'sweep must cover {pattern}')
+    def test_watchdog_sweep_requires_explicit_ownership_not_titles(self):
+        sweep = self.read('burn-watch.sh').split('cleanup_probe_sessions() {', 1)[1].split('\n}', 1)[0]
+        self.assertIn('ck-zcode-cleanup.py', sweep)
+        self.assertNotIn('title LIKE', sweep)
+        self.assertNotIn('DELETE FROM', sweep)
+        self.assertTrue((REPO / 'tests/session-safety-audit.py').is_file(),
+                        'actual deletion sets and error branches need behavior tests')
 
     def test_worker_self_heals_dead_resume_chains(self):
         worker = self.read('codexc-zcode-worker')

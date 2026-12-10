@@ -90,19 +90,62 @@ case "$_idle_raw" in
     *) IDLE_PROMPT="$(printf '%s' "$_idle_raw" | tr '\n' ' ')" ;;
 esac
 
+usage_leaf_id() {
+    python3 - "$PWD/.codingkeeper/active-leaf.json" <<'PY_USAGE_LEAF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as source:
+        value = json.load(source)
+    ident = value.get('id') if isinstance(value, dict) else ''
+    if isinstance(ident, str) and 1 <= len(ident) <= 512 and all(ord(c) >= 32 for c in ident):
+        print(ident, end='')
+        raise SystemExit(0)
+except (OSError, ValueError, UnicodeError):
+    pass
+print('unbound', end='')
+PY_USAGE_LEAF
+}
+
+usage_begin() {  # $1 phase $2 prompt file $3 tool
+    [ "${CODEXC_USAGE_ENABLE:-1}" = 0 ] && return 0
+    local phase="$1" task_file="$2" tool="$3" leaf
+    leaf="$(usage_leaf_id)" || leaf=unbound
+    CK_USAGE_ATTEMPT="$(python3 "$CK_COMMON_DIR/ck-usage.py" begin --project "$PWD" --phase "$phase" \
+        --tool "$tool" --leaf-id "$leaf" --task-file "$task_file" --owner-pid "$$" 2>/dev/null)" || {
+        log "usage budget denied or ledger unavailable; no request started"
+        CK_USAGE_ATTEMPT=""
+        return 1
+    }
+    return 0
+}
+
+usage_finish() {  # $1 status $2 exit code $3 output file
+    [ "${CODEXC_USAGE_ENABLE:-1}" = 0 ] && return 0
+    [ -n "${CK_USAGE_ATTEMPT:-}" ] || return 0
+    local status="$1" code="$2" output="$3" rc
+    python3 "$CK_COMMON_DIR/ck-usage.py" finish "$CK_USAGE_ATTEMPT" --output "$output" \
+        --status "$status" --exit-code "$code" --owner-pid "$$" >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] || log "usage ledger could not record turn (rc=$rc)"
+    CK_USAGE_ATTEMPT=""
+    return "$rc"
+}
+
 # one headless turn: blocking subprocess with hard timeout; stdout carries the
 # worker's final message. Returns 0 and fills $2 (stdout file); rc 124 = timeout
 # (dry 模式在 run_runner 里就拦截返回, 不会走到这里)
-headless_turn_once() {  # $1=task text $2=outfile
-    local outfile="$2" instrfile="$2.instr" rpid waited=0 rc tool=headless deadline
-    local launch=(/bin/bash -c "$CODEXC_HEADLESS_CMD") provider_reloading="${3:-0}"
+headless_turn_once() {  # $1=task text $2=outfile $3=provider reload $4=phase
+    local outfile="$2" instrfile="$2.instr" rpid waited=0 rc tool=headless usage_tool deadline
+    local launch=(/bin/bash -c "$CODEXC_HEADLESS_CMD") provider_reloading="${3:-0}" phase="${4:-worker}"
     tool="$(headless_provider_tool)" || tool=headless
+    usage_tool="$(headless_usage_tool)" || return 1
     : > "$outfile" || return 1
     ck_run_check || return 125
     require_gate_check || return 1
     deadline="${CK_WINDOW_DEADLINE:-0}"
     printf '%s' "$1" > "$instrfile" || return 1
-    review_groups_prepare || return 1
+    usage_begin "$phase" "$instrfile" "$usage_tool" || return 1
+    review_groups_prepare || { usage_finish failed 1 "$outfile" || true; return 1; }
     if [ "$tool" != headless ] && [ -f "$CK_COMMON_DIR/ck-provider.py" ]; then
         launch=(env CODEXC_PROVIDER_RELOADING="$provider_reloading" python3 "$CK_COMMON_DIR/ck-provider.py" exec "$tool" -- /bin/bash -c "$CODEXC_HEADLESS_CMD")
     fi
@@ -113,14 +156,16 @@ headless_turn_once() {  # $1=task text $2=outfile
             review_group_stop "$rpid"
             wait "$rpid" 2>/dev/null
             printf '\n[turn stopped: availability window closed or manual halt]\n' >> "$outfile"
-            headless_save_turn "$instrfile" "$outfile" || return 1
+            headless_save_turn "$instrfile" "$outfile" || { usage_finish cancelled 125 "$outfile" || true; return 1; }
+            usage_finish cancelled 125 "$outfile" || return 1
             return 125
         fi
         if [ "$waited" -ge "$CODEXC_HEADLESS_TIMEOUT" ]; then
             review_group_stop "$rpid"
             wait "$rpid" 2>/dev/null
             printf '\n[turn timed out after %ss]\n' "$CODEXC_HEADLESS_TIMEOUT" >> "$outfile"
-            headless_save_turn "$instrfile" "$outfile" || return 1
+            headless_save_turn "$instrfile" "$outfile" || { usage_finish timeout 124 "$outfile" || true; return 1; }
+            usage_finish timeout 124 "$outfile" || return 1
             return 124
         fi
         # 回合心跳 (每 30s): 子进程活着=真在烧, status.json 保活让面板显示真实
@@ -132,8 +177,9 @@ headless_turn_once() {  # $1=task text $2=outfile
         waited=$((waited + 1))
     done
     wait "$rpid" 2>/dev/null; rc=$?
-    review_group_stop "$rpid" || return 1
-    headless_save_turn "$instrfile" "$outfile" || return 1
+    review_group_stop "$rpid" || { usage_finish failed 1 "$outfile" || true; return 1; }
+    headless_save_turn "$instrfile" "$outfile" || { usage_finish failed "$rc" "$outfile" || true; return 1; }
+    if [ "$rc" -eq 0 ]; then usage_finish success 0 "$outfile" || return 1; else usage_finish failed "$rc" "$outfile" || return 1; fi
     ck_run_check || return 125
     [ "$deadline" -eq 0 ] || [ "$(date +%s)" -lt "$deadline" ] || return 125
     LC_ALL=C tr -d '\000' < "$outfile" > "$outfile.n" && mv "$outfile.n" "$outfile"
@@ -163,6 +209,38 @@ for tool in ('zcode', 'dsh'):
         raise SystemExit(0)
 raise SystemExit(1)
 PYPROVIDER_TOOL
+}
+
+# Usage attribution is broader than provider-recovery eligibility. Recovery only
+# trusts the exact owned ZCode/dsh adapters above; accounting can identify an
+# unwrapped, unambiguous CLI executable or accept an explicit adapter setting.
+headless_usage_tool() {
+    local configured="${CK_USAGE_TOOL:-}" recovered=""
+    case "$configured" in
+        codex|claude|pi|opencode|zcode|dsh|headless)
+            printf '%s' "$configured"; return 0 ;;
+        "") ;;
+        *) log "invalid CK_USAGE_TOOL; refusing to start un-attributed request"; return 2 ;;
+    esac
+    recovered="$(headless_provider_tool 2>/dev/null)" && {
+        case "$recovered" in zcode|dsh) printf '%s' "$recovered"; return 0 ;; esac
+    }
+    python3 - "${CODEXC_HEADLESS_CMD:-}" <<'PYUSAGE_TOOL'
+import os, shlex, sys
+try:
+    command = shlex.split(sys.argv[1])
+except ValueError:
+    print('headless', end='')
+    raise SystemExit(0)
+if not command:
+    print('headless', end='')
+    raise SystemExit(0)
+name = os.path.basename(command[0])
+aliases = {'codex':'codex', 'claude':'claude', 'pi':'pi',
+           'opencode':'opencode', 'zcode':'zcode', 'zcodec':'zcode',
+           'dsh':'dsh', 'dshc':'dsh'}
+print(aliases.get(name, 'headless'), end='')
+PYUSAGE_TOOL
 }
 
 headless_provider_fingerprint() {
@@ -226,8 +304,12 @@ PYPROVIDER_SESSION
 }
 
 headless_turn() {  # shared by worker, gate repair and review repair
+    # The caller's third argument is the adapter reload flag; fourth is the
+    # accounting phase. Treating the reload flag (0/1) as phase silently
+    # blocked every request once the usage ledger was enabled.
+    local phase="${4:-worker}" usage_phase="${4:-worker}"
     local tool fingerprint="" next="" seen="" session="" current_session rc changed=0
-    local wait_phase="" phase text next_at=0 transient=0 retry_at=0 now reloading=0 selections="|"
+    local wait_phase="" text next_at=0 transient=0 retry_at=0 now reloading=0 selections="|"
     tool="$(headless_provider_tool)" || tool=headless
     CK_PROVIDER_LAST_TOOL="$tool"; CK_PROVIDER_LAST_FINGERPRINT=""
     if [ "$CODEXC_PROVIDER_RECOVERY" = 1 ] && [ "$tool" != headless ]; then
@@ -236,7 +318,10 @@ headless_turn() {  # shared by worker, gate repair and review repair
     seen="|$fingerprint|"
     while :; do
         CK_PROVIDER_LAST_FINGERPRINT="$fingerprint"
-        headless_turn_once "$1" "$2" "$reloading"; rc=$?
+        # `phase` is also used for transient waiting status below. Provider
+        # recovery retries must retain the cost/budget phase of the request
+        # (worker/repair/review), not the temporary UI phase.
+        headless_turn_once "$1" "$2" "$reloading" "$usage_phase"; rc=$?
         [ "$rc" -ne 0 ] && [ "$rc" != 124 ] && [ "$rc" != 125 ] || return "$rc"
         [ "$CODEXC_PROVIDER_RECOVERY" = 1 ] && [ -n "$fingerprint" ] || return "$rc"
         headless_provider_error "$2" || return "$rc"
@@ -347,7 +432,7 @@ headless_repair_turn() {
     local repair_failures=0 repair_rc repair_marker
     while :; do
         banner_set "🔧 $repair_kind 修复中 — ${task:-}"
-        headless_turn "$repair_prompt" "$repair_out"; repair_rc=$?
+        headless_turn "$repair_prompt" "$repair_out" 0 repair; repair_rc=$?
         if [ "$repair_rc" = 125 ]; then
             headless_resume_stage || return 1
             continue
@@ -726,7 +811,7 @@ run_runner() {
         CK_TURN_TS=$(date +%s)
         banner_set "📋 $task"
         log "turn started ($task_kind): $task"
-        headless_turn "$prompt" "$outfile"
+        headless_turn "$prompt" "$outfile" 0 worker
         rc=$?
         if [ "$rc" = 125 ]; then
             log "turn stopped by availability policy or manual halt; task remains queued"
@@ -1138,6 +1223,7 @@ cmd_selftest_integration() {
           echo '  EMPTY) exit 0 ;;'
           echo '  SLEEP) sleep 120 ;;'
           echo '  "IDLE-DONE") echo "无事可做 TASK_RESULT: DONE (idle)" ;;'
+          echo '  DONE) printf "fixture model work %s\\n" "$c" >> README.md; echo "证据: fixture README.md 追加 work $c"; echo "TASK_RESULT: DONE" ;;'
           echo '  WORK) printf "real fixture improvement\n" >> README.md; echo "证据: fixture README.md 追加 real fixture improvement"; echo "TASK_RESULT: DONE" ;;'
           echo '  AUTHFAIL) echo "zcode turn failed (rc=1, class=auth): 该令牌已过期"; echo "CK_ERROR_CLASS: auth"; exit 1 ;;'
           echo '  QUOTAFAIL) echo "zcode turn failed (rc=1, class=quota): quota exhausted"; echo "CK_ERROR_CLASS: quota"; exit 1 ;;'
@@ -1153,7 +1239,16 @@ cmd_selftest_integration() {
     it_wait_file() { local desc="$1" path="$2" n=0
         while [ "$n" -lt "$3" ]; do [ -e "$path" ] && { echo "  ok: $desc"; return 0; }; sleep 1; n=$((n+1)); done
         echo "  FAIL: $desc (timeout waiting for $path)"; IT_FAILURES=$((IT_FAILURES+1)); return 1; }
-    it_world() { rm -rf "$1"; mkdir -p "$1/proj/.codingkeeper"; }
+    it_world() {
+        rm -rf "$1"; mkdir -p "$1/proj/.codingkeeper"
+        printf 'headless integration baseline\n' > "$1/proj/README.md"
+        printf '#!/bin/bash\necho fixture gate\n' > "$1/proj/.codingkeeper/gate.sh"
+        chmod +x "$1/proj/.codingkeeper/gate.sh"
+        git -C "$1/proj" init -q || return 1
+        git -C "$1/proj" config user.name 'CodingKeeper Integration' || return 1
+        git -C "$1/proj" config user.email 'integration@example.invalid' || return 1
+        git -C "$1/proj" add README.md && git -C "$1/proj" commit -qm 'fixture baseline'
+    }
 
     echo "== HL-1: happy path =="
     root="$base/hl1"; it_world "$root"; sess="hl1-$$"

@@ -43,7 +43,7 @@ class InstallDepsAudit(unittest.TestCase):
         self.script('node', FAKE_NODE)
         self.script('sqlite3', '#!/bin/bash\nexit 0\n')
         self.script('codex', '#!/bin/bash\nexit 0\n')
-        self.script('swiftc', '#!/bin/bash\nexit 0\n')  # 本机真 swiftc 工具链损坏会挂死
+        self.script('swiftc', '#!/bin/bash\nprintf called > \"$HOME/swiftc-called\"\nexit 0\n')  # 不触碰真 Swift 工具链
         self.env = dict(os.environ, HOME=str(self.home),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
 
@@ -59,6 +59,28 @@ class InstallDepsAudit(unittest.TestCase):
     def run_install(self):
         return subprocess.run([str(REPO / 'install.sh')], env=self.env,
                               text=True, capture_output=True, timeout=60)
+
+    def test_install_links_usage_ledger_used_by_installed_workers(self):
+        self.env.update(FAKE_PY_TOMLLIB='1', FAKE_TMUX_VERSION='3.5a', FAKE_NODE_VERSION='v24.1.0')
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installed = self.home / '.codex/bin/ck-usage.py'
+        self.assertTrue(installed.is_symlink(), 'installed headless/review workers need ck-usage.py')
+        self.assertEqual(installed.resolve(), (REPO / 'ck-usage.py').resolve())
+
+    def test_no_desktop_mode_leaves_running_app_binary_untouched(self):
+        self.env.update(FAKE_PY_TOMLLIB='1', FAKE_TMUX_VERSION='3.5a', FAKE_NODE_VERSION='v24.1.0')
+        desktop = self.home / '.codingkeeper/bin/CodingKeeperBar'
+        desktop.parent.mkdir(parents=True)
+        desktop.write_bytes(b'running-app-binary')
+        result = subprocess.run([str(REPO / 'install.sh'), '--no-desktop'], env=self.env,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(desktop.read_bytes(), b'running-app-binary')
+        self.assertFalse((self.home / 'swiftc-called').exists(),
+                         '--no-desktop must not invoke swiftc or replace the active app')
+        self.assertIn('desktop build skipped by request', result.stdout)
+        self.assertTrue((self.home / '.codex/bin/ck-session.py').is_symlink())
 
     def test_healthy_versions_pass_quietly(self):
         self.env.update(FAKE_PY_TOMLLIB='1', FAKE_TMUX_VERSION='3.5a', FAKE_NODE_VERSION='v24.1.0')

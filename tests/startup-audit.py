@@ -87,7 +87,7 @@ class StartupTests(unittest.TestCase):
         own=sessions/'own.jsonl'; own.write_text(json.dumps({'payload':{'cwd':str(self.p)}})+'\n')
         for n in range(9):
             other=sessions/f'other{n}.jsonl'; other.write_text(json.dumps({'payload':{'cwd':f'/other{n}'}})+'\n'); os.utime(other,(time.time()+n,time.time()+n))
-        r=self.bash('tmux() { echo 999999999; }; pgrep() { :; }; lsof() { :; }; watcher_find_rollout "%1"')
+        r=self.bash('tmux() { echo 999999999; }; pgrep() { :; }; lsof() { printf "n%s\\n" "$PWD/home/sessions/own.jsonl"; }; watcher_find_rollout "%1"')
         self.assertEqual(r.stdout,str(own),r.stderr)
     def test_missing_pane_never_sends_scheduled_text(self):
         r=self.bash('tmux() { case "$1" in display-message) return 0;; send-keys) echo SENT;; esac; }; notify() { :; }; run_scheduler 1 "%404" "test"')

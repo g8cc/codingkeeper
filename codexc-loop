@@ -99,6 +99,7 @@ CODEXC_REVIEW_PASS="$(normalize_uint CODEXC_REVIEW_PASS "${CODEXC_REVIEW_PASS:-2
 CODEXC_REVIEW_TIMEOUT="$(normalize_uint CODEXC_REVIEW_TIMEOUT "${CODEXC_REVIEW_TIMEOUT:-1800}" 1800 5 86400)"
 CODEXC_LOOP_STALL="$(normalize_uint CODEXC_LOOP_STALL "${CODEXC_LOOP_STALL:-300}" 300 5 86400)"
 CODEXC_TURN_TIMEOUT="$(normalize_uint CODEXC_TURN_TIMEOUT "${CODEXC_TURN_TIMEOUT:-3600}" 3600 5 86400)"
+CODEXC_NATIVE_READY_TIMEOUT="$(normalize_uint CODEXC_NATIVE_READY_TIMEOUT "${CODEXC_NATIVE_READY_TIMEOUT:-30}" 30 0 300)"
 # burn mode (default OFF): when the queue runs dry, feed a standing
 # "keep improving" prompt so the boiler keeps burning on the worker's own
 # plan plus a professional hardening checklist. "0/off" restores silent
@@ -152,17 +153,11 @@ feed_msg() {  # $1=pane $2=one-line message
 
 # ---- worker rollout discovery + turn status ---------------------------------
 
-# The worker's active rollout, identified by its session cwd: codex 0.162+
-# holds rollouts in the app-server daemon (outside the pane's process tree),
-# so a tree lsof cannot see them. Walk the newest candidates under
-# CODEX_HOME/sessions (sessions/YYYY/MM/DD/rollout-*.jsonl) and match
-# session_meta.cwd against the pane's working directory — same realpath
-# comparison the queue trust uses, so symlinked project paths still match.
-# CODEXC_LOOP_ROLLOUT overrides the discovery entirely (tests).
-# claude profile: sessions live in $CLAUDE_DIR/projects/<munged>/<uuid>.jsonl
-# where the munge maps BOTH "/" and "." to "-" (underscores survive). Same
-# scoping rule as codex: only the pane's own project dir, never a global
-# newest-file fallback.
+# Discover the pane's rollout from process-held files when available. Daemon
+# ownership can hide those descriptors, so directory-only discovery accepts
+# only a unique project candidate, never the newest of several siblings.
+# CODEXC_LOOP_ROLLOUT remains an explicit debug/test override.
+# Claude/Pi paths are scoped to their native munged project directories.
 claude_project_dir() {
     local p form
     for p in "$1" "$(cd "$1" 2>/dev/null && pwd -P)"; do
@@ -183,41 +178,75 @@ pi_project_dir() {
     printf '%s' "-$(printf '%s' "${1%/}/" | sed 's/\//-/g')-"
 }
 
-find_rollout_pi() {  # $1=pane -> newest pi session jsonl for this cwd
-    local pane="$1" proj munged newest=""
+find_rollout_pi() {  # exact supervisor generation first; legacy panes require open-file proof
+    local pane="$1" proj munged owner managed_owner state
     proj="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)"
     [ -n "$proj" ] || return 0
     munged="$(pi_project_dir "$proj")"
-    [ -n "$munged" ] || return 0
-    newest="$(ls -t "$PI_DIR/sessions/$munged"/*.jsonl 2>/dev/null | head -1)"
-    [ -n "$newest" ] && printf '%s' "$newest"
+    state="$proj/.codingkeeper/provider-supervisor-${pane#%}.json"
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        managed_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null)"
+        python3 "$CK_COMMON_DIR/ck-watcher.py" --managed-file-rollout pi "$PI_DIR/sessions/$munged" \
+            "$proj" "$pane" "$managed_owner" "${CK_PROVIDER_GENERATION:-}"
+        return 0
+    fi
+    owner="$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)"
+    python3 "$CK_COMMON_DIR/ck-watcher.py" --project-rollout "$PI_DIR/sessions/$munged" "$proj" --pane-pid "$owner"
 }
 
-opencode_active_session() {  # $1=cwd -> newest session id (session_v2)
-    python3 - "$1" "$OPENCODE_DIR/opencode.db" <<'PYEOF'
-import json, os, sqlite3, sys
-cwd, db = sys.argv[1], sys.argv[2]
-target = os.path.realpath(cwd)
-try:
-    from pathlib import Path
-    conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
-    rows = conn.execute("SELECT id, directory, time_updated FROM session_v2").fetchall()
-except (sqlite3.Error, OSError):
-    raise SystemExit(0)
-best, best_t = "", -1
-for sid, directory, t in rows:
-    # realpath on BOTH sides: /tmp vs /private/tmp and symlinked projects
-    if directory and os.path.realpath(directory) == target and t > best_t:
-        best, best_t = sid, t
-sys.stdout.write(best)
-PYEOF
-}
-
-find_rollout_opencode() {  # $1=pane -> active session id (used as rollout key)
-    local pane="$1" proj sid
+find_rollout_opencode() {  # $1=pane -> current generation's exact session id
+    local pane="$1" proj owner sid
     proj="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)"
     [ -n "$proj" ] || return 0
-    sid="$(opencode_active_session "$proj")"
+    owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null)"
+    [ -n "$owner" ] && [ -n "${CK_PROVIDER_GENERATION:-}" ] || return 0
+    sid="$(python3 - "$proj" "$OPENCODE_DIR/opencode.db" "$pane" "$owner" "$CK_PROVIDER_GENERATION" <<'PYEOF'
+import json, os, re, sqlite3, sys
+from pathlib import Path
+project, database, pane, owner, generation = sys.argv[1:]
+if (not owner.isdecimal() or int(owner) <= 1 or
+        not re.fullmatch(r'%[0-9]+', pane) or
+        not re.fullmatch(r'[a-f0-9]{32}', generation)):
+    raise SystemExit(0)
+state = Path(project) / '.codingkeeper' / ('provider-supervisor-' + pane[1:] + '.json')
+try:
+    fd = os.open(state, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'r') as source:
+        if os.fstat(source.fileno()).st_size > 65536:
+            raise ValueError('oversize state')
+        record = json.load(source)
+    expected = {'tool': 'opencode', 'pane': pane, 'owner': owner,
+                'project': os.path.realpath(project), 'generation': generation}
+    if not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items()):
+        raise ValueError('stale supervisor state')
+    pid = record.get('pid')
+    if not isinstance(pid, int) or pid <= 1:
+        raise ValueError('invalid supervisor pid')
+    os.kill(pid, 0)
+    sid = record.get('session_id')
+    if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', sid):
+        raise ValueError('session identity is unavailable')
+    pending = record.get('session_pending') is True
+    # If the ID already exists, it must belong to this project. Only an ID
+    # allocated by this live supervisor may be used before its row is created.
+    try:
+        from pathlib import Path
+        db = sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+        rows = db.execute('SELECT directory FROM session_v2 WHERE id=?', (sid,)).fetchall()
+        db.close()
+        if rows and (len(rows) != 1 or os.path.realpath(rows[0][0]) != os.path.realpath(project)):
+            raise ValueError('session belongs to another project')
+        if not rows and not pending:
+            raise ValueError('explicit session does not exist')
+    except sqlite3.OperationalError as error:
+        message = str(error).lower()
+        if 'no such table' in message or not pending:
+            raise ValueError('OpenCode session cannot be verified')
+    print(sid)
+except (OSError, ValueError, TypeError, json.JSONDecodeError, sqlite3.Error):
+    pass
+PYEOF
+)"
     [ -n "$sid" ] && printf '%s' "$sid"
 }
 
@@ -252,18 +281,34 @@ PYEOF
     esac
 }
 
-find_rollout_claude() {  # $1=pane -> prints path or nothing
-    local pane="$1" proj munged newest=""
+find_rollout_claude() {
+    local pane="$1" proj munged owner managed_owner state
     proj="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)"
     [ -n "$proj" ] || return 0
     munged="$(claude_project_dir "$proj")"
-    [ -n "$munged" ] || return 0
-    newest="$(ls -t "$CLAUDE_DIR/projects/$munged"/*.jsonl 2>/dev/null | head -1)"
-    [ -n "$newest" ] && printf '%s' "$newest"
+    state="$proj/.codingkeeper/provider-supervisor-${pane#%}.json"
+    if [ -e "$state" ] || [ -L "$state" ]; then
+        managed_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null)"
+        python3 "$CK_COMMON_DIR/ck-watcher.py" --managed-file-rollout claude "$CLAUDE_DIR/projects/$munged" \
+            "$proj" "$pane" "$managed_owner" "${CK_PROVIDER_GENERATION:-}"
+        return 0
+    fi
+    owner="$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)"
+    python3 "$CK_COMMON_DIR/ck-watcher.py" --project-rollout "$CLAUDE_DIR/projects/$munged" "$proj" --pane-pid "$owner"
 }
 
 find_rollout() {  # $1=pane -> prints path or nothing
-    local pane="$1" proj
+    local pane="$1" proj managed_owner managed_project managed_state
+    if [ "${CODEXC_TOOL:-}" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && [ -n "${CK_PROVIDER_GENERATION:-}" ]; then
+        managed_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null || true)"
+        managed_project="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null || true)"
+        [ -n "$managed_owner" ] && [ -n "$managed_project" ] || return 0
+        managed_state="$managed_project/.codingkeeper/session-${pane#%}.json"
+        if [ -e "$managed_state" ]; then
+            python3 "$CK_SESSION_BINDING_SCRIPT" select codex "$pane" "$managed_owner" "$CK_PROVIDER_GENERATION" "$managed_project" 2>/dev/null || true
+            return 0
+        fi
+    fi
     if [ -n "${CODEXC_LOOP_ROLLOUT:-}" ]; then
         printf '%s' "$CODEXC_LOOP_ROLLOUT"
         return 0
@@ -276,7 +321,8 @@ find_rollout() {  # $1=pane -> prints path or nothing
     proj="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)"
     [ -n "$proj" ] || return 0
     python3 "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/ck-watcher.py" \
-        --codex-rollout "$CODEX_HOME_DIR/sessions" "$proj"
+        --codex-rollout "$CODEX_HOME_DIR/sessions" "$proj" \
+        --pane-pid "$(tmux display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)"
 }
 
 # Read only a bounded tail and use the actual event byte offset as its token.
@@ -471,7 +517,46 @@ banner_set() {  # $1=横幅文本
 }
 
 loop_pause() {  # Serialize runner parks with task acceptance.
-    python3 "$CK_COMMON_DIR/ck-leaf.py" halt "$1"
+    python3 "$CK_COMMON_DIR/ck-leaf.py" halt "$1" || return 1
+    tui_usage_finish cancelled 125
+}
+
+tui_usage_finish() {  # $1 status $2 exit code; only the reservation this driver owns
+    [ -n "${CK_TUI_USAGE_ATTEMPT:-}" ] || return 0
+    local source
+    source="$(find_rollout "${CK_TUI_USAGE_PANE:-${pane:-}}")" || source=""
+    if ! python3 "$CK_COMMON_DIR/ck-usage.py" finish-native "$CK_TUI_USAGE_ATTEMPT"         --source "$source" --status "$1" --exit-code "$2" --owner-pid "$$" >/dev/null; then
+        log "usage ledger could not settle TUI turn; pending reservation preserved"
+        return 1
+    fi
+    CK_TUI_USAGE_ATTEMPT=""
+}
+
+tui_usage_begin() {  # $1 prompt $2 worker|repair; reserve before either keyboard write
+    [ "${CODEXC_USAGE_ENABLE:-1}" != 0 ] || return 0
+    [ "$CODEXC_LOOP_DRY" != 1 ] || return 0
+    local prompt_file leaf
+    tui_usage_finish interrupted 125 || return 1
+    CK_TUI_USAGE_PANE="$pane"
+    leaf="${CODEXC_LEAF_EVIDENCE_DIR:-}"
+    leaf="${leaf##*/}"
+    leaf="${leaf:-unbound}"
+    prompt_file="$(mktemp "$PWD/.codingkeeper/.loop-usage.XXXXXX")" || return 1
+    if ! printf '%s' "$1" > "$prompt_file"; then rm -f "$prompt_file"; return 1; fi
+    CK_TUI_USAGE_ATTEMPT="$(python3 "$CK_COMMON_DIR/ck-usage.py" begin --project "$PWD"         --phase "$2" --tool "$CODEXC_TOOL" --leaf-id "$leaf" --task-file "$prompt_file"         --native-source "$rollout" --native-cursor "$feed_size"         --native-database "$OPENCODE_DIR/opencode.db" --owner-pid "$$")"
+    local result=$?
+    rm -f "$prompt_file"
+    if [ "$result" != 0 ]; then
+        CK_TUI_USAGE_ATTEMPT=""
+        log "usage budget denied or ledger unavailable; no TUI request sent"
+        python3 "$CK_COMMON_DIR/ck-leaf.py" halt "usage budget denied or ledger unavailable" || return 1
+        return 1
+    fi
+}
+
+tui_loop_cleanup() {
+    tui_usage_finish interrupted 125 || true
+    loop_cleanup
 }
 
 # Snapshot BEFORE every feed, including feedback. A worker may finish before
@@ -480,6 +565,24 @@ feed_turn() {
     ck_run_check || return 125
     require_gate_check || return 1
     rollout="$(find_rollout "$pane")"
+    # codexc starts the loop before the TUI process. For a managed Codex pane,
+    # wait for the relay's exact thread/file binding before reserving usage or
+    # sending the first queued prompt; otherwise that first turn is irrevocably
+    # recorded with an empty native source. Explicit test/debug rollout paths
+    # and unmanaged legacy panes retain their existing behavior.
+    if [ "$CODEXC_TOOL" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && \
+       [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -z "${CODEXC_LOOP_ROLLOUT:-}" ]; then
+        native_ready_wait=0
+        while [ -z "$rollout" ] && [ "$native_ready_wait" -lt "$CODEXC_NATIVE_READY_TIMEOUT" ]; do
+            sleep 1
+            native_ready_wait=$((native_ready_wait + 1))
+            rollout="$(find_rollout "$pane")"
+        done
+        if [ -z "$rollout" ] || [ ! -f "$rollout" ]; then
+            log "exact Codex pane/session binding unavailable; no request sent"
+            return 1
+        fi
+    fi
     feed_path="$rollout"
     feed_size="$(terminal_count "$rollout")"
     last_path="$rollout"
@@ -488,7 +591,11 @@ feed_turn() {
     feed_started=$(date +%s)
     last_progress_ts=$feed_started
     provider_wait_at=0; provider_wait_seconds=0
-    feed_msg "$pane" "$1"
+    tui_usage_begin "$1" "${2:-worker}" || return 1
+    if ! feed_msg "$pane" "$1"; then
+        tui_usage_finish failed 1 || return 1
+        return 1
+    fi
 }
 
 # 状态快照: 桌面面板(menu bar app)的数据源, 每次状态变化即覆盖写
@@ -520,7 +627,7 @@ run_driver() {  # $1=pane
 
     mkdir -p ".codingkeeper" 2>/dev/null || return 1
     runner_lock_acquire || return 1
-    trap loop_cleanup EXIT
+    trap tui_loop_cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     migrate_state_dir
@@ -537,7 +644,7 @@ run_driver() {  # $1=pane
     gate_out=".codingkeeper/.loop-gate.$$"
     review_out=".codingkeeper/.loop-review.$$"
     LOOP_TMP_FILES="$msgfile $msgfile.tok $gate_out $review_out $review_out.instr"
-    trap loop_cleanup EXIT
+    trap tui_loop_cleanup EXIT
 
     log "loop driver armed on pane $pane (poll=${CODEXC_LOOP_POLL}s gate_retries=$CODEXC_GATE_RETRIES review_pass=$CODEXC_REVIEW_PASS dry=$CODEXC_LOOP_DRY)"
     notify "无人值守循环已启动 (队列: .codingkeeper/queue.md)"
@@ -547,6 +654,7 @@ run_driver() {  # $1=pane
         sleep "$CODEXC_LOOP_POLL"
 
         if [ -e ".codingkeeper/loop.halt" ]; then
+            tui_usage_finish cancelled 125 || return 1
             provider_wait_at=0
             if [ "$halted_logged" = "0" ]; then
                 banner_set "⛔ 已挂起: ck resume 复燃"
@@ -560,6 +668,7 @@ run_driver() {  # $1=pane
             provider_wait_at=0
             if [ "$mode" = task ] && [ "$phase" = work ]; then
                 tmux send-keys -t "$pane" C-c 2>/dev/null || true
+                tui_usage_finish cancelled 125 || return 1
                 mode="idle"; phase=""; CK_TURN_TS=0
             fi
             if [ "${CK_WINDOW_REASON:-}" = user_interactive ]; then
@@ -596,6 +705,7 @@ run_driver() {  # $1=pane
                 fi
             fi
             if [ $((turn_now - feed_started - provider_wait_seconds)) -ge "$CODEXC_TURN_TIMEOUT" ]; then
+                tui_usage_finish timeout 124 || return 1
                 log "parked: worker turn exceeded ${CODEXC_TURN_TIMEOUT}s"
                 notify "循环挂起: 回合超过 ${CODEXC_TURN_TIMEOUT}s — $task"
                 mode="halt"; phase=""
@@ -782,6 +892,7 @@ run_driver() {  # $1=pane
                 log "stale completion ignored (token $token <= feed baseline $feed_size)"
                 continue
             fi
+            tui_usage_finish success 0 || { loop_pause "usage ledger unavailable"; return 1; }
             done_path="$rollout"; done_size=$cur_size
         fi
 
@@ -868,7 +979,7 @@ run_driver() {  # $1=pane
                 fi
                 banner_set "🔧 gate 修复中 (第 $gate_rounds/$CODEXC_GATE_RETRIES 轮) — $task"
                 log "gate failed (round $gate_rounds/$CODEXC_GATE_RETRIES) rc=$rc"
-                if feed_turn "[codexc-loop] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请修复后以 TASK_RESULT: DONE 结尾"; then
+                if feed_turn "[codexc-loop] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请修复后以 TASK_RESULT: DONE 结尾" repair; then
                     last_progress_ts=$(date +%s)
                 else
                     log "gate feedback deferred (pane busy?) — will retry when the rollout grows"
@@ -930,7 +1041,7 @@ run_driver() {  # $1=pane
             if [ "$bugs" -gt 0 ]; then
                 zero_streak=0
                 log "review round $review_rounds found $bugs bug(s)"
-                if feed_turn "[codexc-loop] 独立审查发现 $bugs 个 bug: $(review_tail "$review_out") —— 请修复后以 TASK_RESULT: DONE 结尾"; then
+                if feed_turn "[codexc-loop] 独立审查发现 $bugs 个 bug: $(review_tail "$review_out") —— 请修复后以 TASK_RESULT: DONE 结尾" repair; then
                     last_progress_ts=$(date +%s)
                 else
                     log "review feedback deferred (pane busy?) — will retry when the rollout grows"
@@ -1406,7 +1517,7 @@ cmd_selftest_integration() {
     command -v tmux >/dev/null || { echo "integration selftest needs tmux"; return 1; }
     local base="/tmp/codexc-loop-it.$$" root sess driver_pid
     echo "== scenario 1: happy path (feed -> gate -> 2x zero reviews -> done) =="
-    root="$(it_world "$base-s1")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s1-$$"
+    root="$(it_world "$base-s1")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s1-$$"
     printf '# q\n## ready\n- [ ] 实现加法函数\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho "gate ok"\nexit 0\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0 0
@@ -1425,7 +1536,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 2: gate fails once, then passes =="
-    root="$(it_world "$base-s2")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s2-$$"
+    root="$(it_world "$base-s2")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s2-$$"
     printf '# q\n## ready\n- [ ] 任务B\n' > "$root/proj/.codingkeeper/queue.md"
     { echo '#!/bin/bash'
       echo 'c=$(cat '"$root"'/gate.counts 2>/dev/null || echo 1)'
@@ -1451,7 +1562,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 3: review finds bugs, fix, then two zero reviews =="
-    root="$(it_world "$base-s3")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s3-$$"
+    root="$(it_world "$base-s3")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s3-$$"
     printf '# q\n## ready\n- [ ] 任务C\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 3 0 0
@@ -1472,7 +1583,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 4: review rounds exhausted -> park + halt file =="
-    root="$(it_world "$base-s4")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s4-$$"
+    root="$(it_world "$base-s4")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s4-$$"
     printf '# q\n## ready\n- [ ] 任务D\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 1 1 1 1 1 1 1
@@ -1498,7 +1609,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 5: BLOCKED marker -> park =="
-    root="$(it_world "$base-s5")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s5-$$"
+    root="$(it_world "$base-s5")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s5-$$"
     printf '# q\n## ready\n- [ ] 任务E\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0
@@ -1515,7 +1626,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 6: completion without TASK_RESULT marker -> park =="
-    root="$(it_world "$base-s6")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s6-$$"
+    root="$(it_world "$base-s6")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s6-$$"
     printf '# q\n## ready\n- [ ] 任务F\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0
@@ -1532,7 +1643,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 7: no rollout progress after feed -> stall park =="
-    root="$(it_world "$base-s7")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s7-$$"
+    root="$(it_world "$base-s7")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s7-$$"
     printf '# q\n## ready\n- [ ] 任务G\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0
@@ -1547,7 +1658,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 8: hanging gate -> timeout + tree kill =="
-    root="$(it_world "$base-s8")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s8-$$"
+    root="$(it_world "$base-s8")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s8-$$"
     printf '# q\n## ready\n- [ ] 任务H\n' > "$root/proj/.codingkeeper/queue.md"
     it_hanging_fixture "$root/proj/.codingkeeper/gate.sh" "$root/gate.pids" gate
     it_fake_review "$root/review.sh" 0
@@ -1566,7 +1677,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 9: hanging reviewer -> review timeout park =="
-    root="$(it_world "$base-s9")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s9-$$"
+    root="$(it_world "$base-s9")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s9-$$"
     printf '# q\n## ready\n- [ ] 任务I\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_hanging_fixture "$root/review.sh" "$root/review.pids" review
@@ -1586,7 +1697,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 10: two-task queue with halt/resume between =="
-    root="$(it_world "$base-s10")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s10-$$"
+    root="$(it_world "$base-s10")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s10-$$"
     printf '# q\n## ready\n- [ ] 任务甲\n- [ ] 任务乙\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     it_fake_review "$root/review.sh" 0 0 0 0
@@ -1610,7 +1721,7 @@ cmd_selftest_integration() {
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 11: special-character task text round-trips =="
-    root="$(it_world "$base-s11")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s11-$$"
+    root="$(it_world "$base-s11")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s11-$$"
     cat > "$root/proj/.codingkeeper/queue.md" <<'EOF'
 # q
 ## ready
@@ -1697,7 +1808,7 @@ EOF
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 14: invalid review resets consecutive passes, then accept =="
-    root="$(it_world "$base-s14")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s14-$$"
+    root="$(it_world "$base-s14")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s14-$$"
     printf '# q\n## ready\n- [ ] 任务N\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     {
@@ -1722,7 +1833,7 @@ EOF
     tmux kill-session -t "$sess" 2>/dev/null
 
     echo "== scenario 15: always-unparseable review parks after exactly one retry =="
-    root="$(it_world "$base-s15")"; if [ "$IT_TOOL" = opencode ]; then rolloc=""; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s15-$$"
+    root="$(it_world "$base-s15")"; if [ "$IT_TOOL" = opencode ]; then rolloc="ses_scratch"; worker_cmd="sh -c 'echo \"ctrl+p commands\"; cat > $root/fed.log'"; export OPENCODE_DATA_DIR="$root/home/oc"; else rolloc="$root/home/sessions-w.jsonl"; worker_cmd="cat > $root/fed.log"; fi; sess="loopit-s15-$$"
     printf '# q\n## ready\n- [ ] 任务O\n' > "$root/proj/.codingkeeper/queue.md"
     printf '#!/bin/bash\necho ok\n' > "$root/proj/.codingkeeper/gate.sh"; chmod +x "$root/proj/.codingkeeper/gate.sh"
     {

@@ -17,7 +17,7 @@ LIMIT = 16 * 1024 * 1024
 FAKE = r'''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
-import shutil, subprocess, sys
+import shutil, subprocess, sys, time
 args = sys.argv[1:]
 kind = Path(sys.argv[0]).name
 text = sys.stdin.read()
@@ -27,6 +27,9 @@ with Path(os.environ['AUDIT_CALLS']).open('a') as log:
 if os.environ.get('AUDIT_CHILD_FILE'):
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
     Path(os.environ['AUDIT_CHILD_FILE']).write_text(str(child.pid))
+if os.environ.get('AUDIT_BLOCK_FILE'):
+    Path(os.environ['AUDIT_BLOCK_FILE']).write_text(str(os.getpid()))
+    time.sleep(60)
 if kind == 'codex' and os.environ.get('AUDIT_WRITE_FINAL') == '1':
     target = args[args.index('--output-last-message') + 1]
     shutil.copyfile(os.environ['AUDIT_FINAL'], target)
@@ -63,7 +66,7 @@ class ReviewLeafAudit(unittest.TestCase):
         self.out, self.err, self.final = (self.root / name for name in ('out', 'err', 'final'))
         for path in (self.out, self.err, self.final):
             path.write_text('')
-        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+        self.env = dict(os.environ, HOME=str(self.root / 'home'), PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         TMPDIR=str(self.root), ZCODE_CJS=str(self.cjs), ZCODE_MODE='yolo',
                         ZCODE_SESSION_DB=str(self.root / 'zcode-db.sqlite'),
                         ZCODE_TASKS_DB=str(self.root / 'tasks-index.sqlite'),
@@ -237,6 +240,64 @@ class ReviewLeafAudit(unittest.TestCase):
         self.assertEqual(args[args.index('--sandbox') + 1], 'read-only')
         self.assertEqual(args[-1], '-')
         self.assertIn(str(self.evidence / 'changes.diff'), call['stdin'])
+
+    def test_codex_and_auto_allow_captured_file_inspection_without_project_execution(self):
+        # Codex exposes local file reads through its shell. A blanket command
+        # ban makes an otherwise healthy independent review unable to inspect
+        # any authoritative evidence (reproduced by the real CLI).
+        for lane in ('codex', 'auto'):
+            with self.subTest(lane=lane):
+                result = self.invoke(lane=lane, final='BUGS: 0')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                call = self.calls()[-1]
+                self.assertEqual(call['kind'], 'codex')
+                prompt = call['stdin']
+                self.assertIn('Read-only shell inspection of the captured files is allowed', prompt)
+                self.assertNotIn('Do not run commands', prompt)
+                self.assertIn('Do not execute project code, tests, gates, builds', prompt)
+                self.assertIn('network requests, workflows or delegates', prompt)
+                self.assertIn('Do not write, edit, delete, commit or create anything', prompt)
+                args = call['argv']
+                self.assertEqual(args[args.index('--sandbox') + 1], 'read-only')
+
+    def test_sigterm_removes_private_cli_tempdir(self):
+        for lane in ('codex', 'zcode'):
+            with self.subTest(lane=lane):
+                marker = self.root / ('blocked-' + lane)
+                env = dict(self.env, AUDIT_BLOCK_FILE=str(marker), AUDIT_RC='0', AUDIT_WRITE_FINAL='0')
+                process = subprocess.Popen([sys.executable, str(ADAPTER), '--lane', lane],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, cwd=self.root,
+                                           env=env, start_new_session=True)
+                try:
+                    process.stdin.write('Review exact leaf')
+                    process.stdin.close()
+                    deadline = time.monotonic() + 10
+                    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), 'fake CLI must be inside run_cli temporary directory')
+                    self.assertEqual(len(list(self.root.glob('codexc-review-*'))), 1)
+                    os.killpg(process.pid, signal.SIGTERM)
+                    deadline = time.monotonic() + 0.05  # ck-review-process escalation grace
+                    while process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.002)
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+                        self.fail('review adapter did not unwind within the owned-group TERM grace')
+                    self.assertEqual(list(self.root.glob('codexc-review-*')), [],
+                                     'SIGTERM must unwind TemporaryDirectory cleanup before group escalation')
+                finally:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    if process.poll() is None:
+                        process.communicate(timeout=2)
+                    if process.stdout is not None:
+                        process.stdout.close()
+                    if process.stderr is not None:
+                        process.stderr.close()
 
     def test_codex_missing_or_empty_last_file_cannot_use_stdout(self):
         for final in (None, ''):

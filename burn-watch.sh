@@ -248,26 +248,18 @@ cli_alive() {  # 双探重试 (间隔 5s): 单发会撞网关抖动窗口误判"
     ok=0
     for try in 1 2; do
         # Retry sleep may cross 09:00. Recheck immediately before every probe.
-        watch_window_open || { rm -f "$out"; return 125; }
-        python3 "$WATCH_DIR/ck-zcode-session.py" exec "$ZCJS" "$ZCJS" --prompt replyOK --cwd "$HOME/.codingkeeper/probe-cwd" --json --no-color > "$out" 2>/dev/null
-        $GREP -q response "$out" && { ok=1; break; }
+        watch_window_open || { rm -f "$out" "$out.err"; return 125; }
+        python3 "$WATCH_DIR/ck-zcode-session.py" capture-disposable probe "$out" "$out.err" \
+            python3 "$WATCH_DIR/ck-zcode-session.py" exec "$ZCJS" "$ZCJS" --prompt replyOK --cwd "$HOME/.codingkeeper/probe-cwd" --json --no-color 2>/dev/null
+        local probe_rc=$?
+        # Exact IDs from each invocation, including a failed first attempt.
+        # Persist cleanup failures; never infer ownership from a title.
+        python3 "$WATCH_DIR/ck-zcode-cleanup.py" request probe "$out" || \
+            alert "watchdog" "probe cleanup deferred — pending exact-ID retry" 2>/dev/null || true
+        [ "$probe_rc" = 0 ] && $GREP -q response "$out" && { ok=1; break; }
         [ "$try" = 2 ] || sleep 5
     done
-    # 自清理: 探测会话用完即删 (只删形如 sess_* 的 id, 防注入)
-    psid="$(python3 -c "
-import json, sys
-try:
-    d = json.load(open(sys.argv[1], encoding='utf-8', errors='replace'))
-    sid = d.get('sessionId', '')
-    print(sid if sid.startswith('sess_') else '')
-except Exception:
-    print('')
-" "$out" 2>/dev/null)"
-    case "$psid" in
-        sess_*) sqlite3 "$HOME/.zcode/cli/db/db.sqlite" "DELETE FROM session WHERE id='$psid'" 2>/dev/null
-                sqlite3 "$HOME/.zcode/v2/tasks-index.sqlite" "DELETE FROM tasks WHERE task_id='$psid'" 2>/dev/null ;;
-    esac
-    rm -f "$out"
+    rm -f "$out" "$out.err"
     if [ "$ok" = "1" ]; then
         rm -f "$HOME/.codingkeeper/cli-probe-fail-ts"
         return 0
@@ -289,40 +281,10 @@ revive() {  # $1=proj — 有界、保留 halt 的 nohup 复燃 (注册表驱动
     ) || return 1
 }
 
-# 探测会话自动清理: 看门狗的健康探测 (replyOK) 会在 zcode db 留会话行,
-# 1 小时后自动删除 — 界面不再堆积 (级联清理消息与用量记录)
+# Only retry exact-ID requests recorded by our disposable probe/review paths.
+# Legacy matching titles and all worker history are intentionally left alone.
 cleanup_probe_sessions() {
-    # 自动化通道会话行 (探测/审核/worker 废弃链) 1 小时后清除, 界面零堆积。
-    # worker 活链指针 (各项目 zcode-session-id) 无论多久都不清: 超长轮次
-    # 中途行不刷新, 按时间判死会误杀; 真废弃链由 worker 端 heal 在 resume
-    # 失败时自清 sid 文件换新链。
-    local cutoff=$(( $(date +%s) - 3600 ))000
-    local live sid excludes="" chain_clause=""
-    while IFS= read -r fdir <&3; do
-        for f in "$fdir/.codingkeeper/zcode-session-id" \
-                 "$fdir/.codingkeeper/zcode-session-id.retry"; do
-            [ -f "$f" ] || continue
-            sid="$(head -c 64 "$f" 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
-            case "$sid" in sess_*) excludes="$excludes '$sid'," ;; esac
-        done
-    done 3< <(fleet_furnaces)
-    excludes="${excludes%,}"
-    [ -n "$excludes" ] && chain_clause="AND id NOT IN ($excludes)"
-    sqlite3 "$HOME/.zcode/cli/db/db.sqlite" \
-      "DELETE FROM session WHERE time_updated < $cutoff AND (
-         title IN ('replyOK','Reply with exactly: OK')
-         OR title LIKE 'Review the single leaf%'
-         OR title LIKE '你是独立%'
-         OR (title LIKE '[codexc-headless]%' $chain_clause))" 2>/dev/null
-    # 桌面侧栏的 tasks-index 是独立库, 同步清扫 (列名 task_id)
-    [ -n "$excludes" ] && chain_clause="AND task_id NOT IN ($excludes)"
-    sqlite3 "$HOME/.zcode/v2/tasks-index.sqlite" \
-      "DELETE FROM tasks WHERE updated_at < $cutoff AND (
-         title IN ('replyOK','Reply with exactly: OK')
-         OR title LIKE 'Review the single leaf%'
-         OR title LIKE '你是独立%'
-         OR (title LIKE '[codexc-headless]%' $chain_clause))" 2>/dev/null
-    return 0
+    python3 "$WATCH_DIR/ck-zcode-cleanup.py" sweep
 }
 
 revive_parked() {

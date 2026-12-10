@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 # CK_AUDIT_SOURCE: 指向保存的旧源码目录 (需含 burn-watch.sh 与 ck-window.py),
@@ -39,6 +40,7 @@ class WatchWindowAudit(unittest.TestCase):
         (self.lib / "ck-window.py").symlink_to(REPO / "ck-window.py")
         (self.lib / "ck-log.py").symlink_to(REPO / "ck-log.py")
         (self.lib / "ck-zcode-session.py").symlink_to(REPO / "ck-zcode-session.py")
+        (self.lib / "ck-zcode-cleanup.py").symlink_to(REPO / "ck-zcode-cleanup.py")
         (self.lib / "ck-leaf.py").symlink_to(REPO / "ck-leaf.py")
         self.projects = self.root / "Documents/work/code/AI/AIworkspace"
         (self.root / ".codingkeeper").mkdir()
@@ -184,14 +186,28 @@ class WatchWindowAudit(unittest.TestCase):
                         "前缀外注册炉子必须能被真实 revive 拉起 (nohup fake 落 launches)")
 
     def test_probe_cleanup_excludes_live_sessions_across_registry_paths(self):
-        # 同类病灶: cleanup 的活链排除曾用 Documents 硬编码 glob — 注册表前缀外
-        # 炉子的活会话进不了排除名单, 自动化标题的活链会被误删
-        outside = self.scaffold(self.project("outsider", parent=self.root / "elsewhere"))
-        (outside / "zcode-session-id").write_text("sess_outsidelive0000000000000000000\n")
-        self.shell("cleanup_probe_sessions\n")
-        sql = (self.root / "sqlite-args").read_text()
-        self.assertIn("sess_outsidelive0000000000000000000", sql,
-                      "前缀外炉子的活链 sid 必须进 NOT IN 排除名单")
+        # Protection follows all registered paths, not watchdog eligibility or
+        # SQL text. Use real private DBs and an explicitly owned pending ID.
+        import sqlite3
+        outside = self.project("outsider", parent=self.root / "elsewhere")
+        sid = "sess_outsidelive0000000000000000000"
+        (outside / "zcode-session-id").write_text(sid + "\n")
+        (self.root / ".codingkeeper/projects").write_text(str(outside.parent) + "\n")
+        databases = ((self.root / '.zcode/cli/db/db.sqlite', 'session', 'id'),
+                     (self.root / '.zcode/v2/tasks-index.sqlite', 'tasks', 'task_id'))
+        for path, table, column in databases:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE ' + table + ' (' + column + ' TEXT PRIMARY KEY)')
+                db.execute('INSERT INTO ' + table + ' VALUES (?)', (sid,))
+        (self.root / 'cleanup.out').write_text(json.dumps({'sessionId': sid}))
+        result = self.shell('python3 "$WATCH_DIR/ck-zcode-cleanup.py" request review "$WATCH_ROOT/cleanup.out" || true\n'
+                            'cleanup_probe_sessions; printf "rc=%s" "$?"\n')
+        self.assertIn('rc=1', result.stdout)
+        self.assertIn('active/retry', result.stderr)
+        for path, table, _column in databases:
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute('SELECT * FROM ' + table).fetchall(), [(sid,)])
 
     def test_registry_glob_line_cannot_expand_fleet(self):
         # 注册表条目经 for $(fleet_furnaces) 词分割+glob 展开: 字面名含 glob 元
@@ -440,15 +456,45 @@ class WatchWindowAudit(unittest.TestCase):
         alerts = (self.root / ".codingkeeper/burn-ALERTS.txt").read_text()
         self.assertIn("磁盘仅剩", alerts, "低水位必须告警")
 
+    def test_non_utf8_fixture_reaps_process_before_return(self):
+        # Exercise the real fixture lifecycle: the child must have been waited
+        # on by tearDown, including when an assertion interrupts the test.
+        spawn = subprocess.Popen
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                children = []
+                def capture(argv, *args, **kwargs):
+                    child = spawn(argv, *args, **kwargs)
+                    if isinstance(argv, list) and argv[:1] == [b'/bin/bash']:
+                        children.append(child)
+                    return child
+                case = WatchWindowAudit('test_proj_alive_survives_non_utf8_cmdlines')
+                if interrupted:
+                    case.run_lib_shell = mock.Mock(side_effect=AssertionError('fixture interruption'))
+                result = unittest.TestResult()
+                try:
+                    with mock.patch.object(subprocess, 'Popen', side_effect=capture):
+                        case.run(result)
+                    self.assertEqual(len(result.failures), int(interrupted), result.failures)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(children[0].returncode,
+                                         'fixture returned without reaping its owned child')
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            os.killpg(child.pid, signal.SIGTERM)
+                        child.communicate(timeout=5)
+
     def test_proj_alive_survives_non_utf8_cmdlines(self):
         # macOS pgrep -f 会对含非法字节序列的进程 cmdline 整体报错弃扫
         # ("illegal byte sequence") — 舰队 runner 的任务参数带中文/二进制时,
         # 一个坏进程就让判活全灭 (全部误判死 → 复燃失控)。扫描必须字节透明。
         furnace = self.scaffold(self.project("byte-furnace"))
         (self.root / ".codingkeeper/projects").write_text(str(furnace.parent) + "\n")
-        subprocess.Popen([b'/bin/bash', b'-c',
-                          b'exec -a "codexc-headless run\xff" sleep 30'],
-                         cwd=str(furnace.parent), env=self.env, start_new_session=True)
+        self.processes.append(subprocess.Popen(
+            [b'/bin/bash', b'-c', b'exec -a "codexc-headless run\xff" sleep 30'],
+            cwd=str(furnace.parent), env=self.env, start_new_session=True))
         deadline = time.monotonic() + 5
         seen = False
         while time.monotonic() < deadline:

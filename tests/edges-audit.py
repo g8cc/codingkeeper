@@ -7,6 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+import sqlite3
+import hashlib
 
 REPO = Path(__file__).resolve().parent.parent
 os.environ['CODEXC_FLEET_TEMP_FILTER'] = '0'  # fixture 舰队建在临时根下 — 服务端过滤会让位
@@ -19,7 +22,21 @@ class EdgesAudit(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+        # Direct suite runs need the same isolation as tests/run-all: an
+        # inherited worker override bypasses our fake, and a real session DB
+        # legitimately heals the deliberately nonexistent fixture session.
+        allowed = {'PATH', 'LANG', 'TERM', 'COLORTERM', 'SHELL', 'USER', 'LOGNAME'}
+        self.env = {key: value for key, value in os.environ.items()
+                    if key in allowed or key.startswith('LC_')}
+        home = self.root / 'home'
+        home.mkdir()
+        self.env.update(HOME=str(home), TMPDIR=str(self.root),
+                        PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', os.defpath),
+                        CODEXC_FLEET_TEMP_FILTER='0', CODEXC_NOTIFY='0')
+        for kind in ('CONFIG', 'DATA', 'CACHE', 'STATE'):
+            directory = home / ('xdg-' + kind.lower())
+            directory.mkdir()
+            self.env['XDG_' + kind + '_HOME'] = str(directory)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -133,7 +150,12 @@ class EdgesAudit(unittest.TestCase):
         (self.root / "fingerprint" / ".codingkeeper").mkdir(parents=True)
         date = subprocess.check_output(["date", "+%F"], text=True).strip()
         (self.root / "alerts.txt").write_text((date + " 00:00:00 | fingerprint | 复燃#fingerprint#0\n") * 2)
-        result = self.run_shell(self.watchdog_lib() + '\npatrol_once\n')
+        source = self.watchdog_lib()
+        # The daily-budget test must reach its budget branch at every wall-clock
+        # time; otherwise the real default 23:00–09:00 window skips revival at
+        # 09:00 and the fixture only re-reads its preseeded alert lines.
+        self.env["CODEXC_ACTIVE_WINDOW"] = ""
+        result = self.run_shell(source + '\npatrol_once\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("复燃超限(2)", (self.root / "alerts.txt").read_text(),
                       "预算路径必须真跑到 — 空转巡逻 (零炉) 不能算通过")
@@ -198,6 +220,35 @@ class EdgesAudit(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(dest.resolve(), source.resolve())
         self.assertEqual(list(target.iterdir()), [])
+
+
+class EdgesIsolationAudit(unittest.TestCase):
+    def test_external_worker_home_and_session_database_do_not_change_fixtures(self):
+        with tempfile.TemporaryDirectory(prefix='ck-edges-outside-') as temp:
+            world = Path(temp)
+            external_home = world / 'home'
+            db = external_home / '.zcode/cli/db/db.sqlite'
+            db.parent.mkdir(parents=True)
+            with sqlite3.connect(db) as connection:
+                connection.execute('CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, path TEXT)')
+            before = hashlib.sha256(db.read_bytes()).hexdigest()
+            sentinel = world / 'wrong-worker-ran'
+            worker = world / 'outside-worker'
+            worker.write_text('#!/bin/bash\n: > "' + str(sentinel) + '"\nprintf unexpected-worker\n')
+            worker.chmod(0o755)
+            variants = [
+                ('test_worker_entry_paths_are_shell_quoted', {'CODEXC_HEADLESS_CMD': str(worker)}),
+                ('test_invalid_session_does_not_truncate_existing', {'HOME': str(external_home)}),
+                ('test_invalid_session_does_not_truncate_existing', {'ZCODE_SESSION_DB': str(db)}),
+            ]
+            for method, overrides in variants:
+                with self.subTest(method=method, overrides=tuple(overrides)):
+                    result = unittest.TestResult()
+                    with patch.dict(os.environ, overrides):
+                        EdgesAudit(method).run(result)
+                    self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+            self.assertFalse(sentinel.exists(), 'an inherited worker command escaped the fake fixture')
+            self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)
 
 
 if __name__ == "__main__":

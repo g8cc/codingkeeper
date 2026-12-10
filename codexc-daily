@@ -105,58 +105,41 @@ idle_seconds() {
 pause_cmd()  { (umask 077; mkdir -p "$CODEX_HOME_DIR" && touch "$PAUSE_FILE") || return 1; echo "codexc-daily: paused (run 'codexc-daily resume' to re-enable)"; log "paused"; }
 resume_cmd() { rm -f "$PAUSE_FILE"; echo "codexc-daily: resumed"; log "resumed"; }
 
-# Path of the most recent codex session rollout (newest *.jsonl by mtime)
+# Latest unambiguous MAIN session. Child rollouts share cwd but do not own
+# the parent's pane. Reuse watcher metadata rules, including bounded reads.
 latest_rollout() {
-    python3 - "$CODEX_HOME_DIR/sessions" <<'PYEOF'
-import base64, os, stat, sys
-
-root = sys.argv[1]
-newest = None
-newest_mtime = -1
-for current, dirs, files in os.walk(root, onerror=lambda _error: None):
-    for name in files:
-        if not name.endswith(".jsonl"):
-            continue
-        path = os.path.join(current, name)
-        try:
-            info = os.stat(path, follow_symlinks=False)
-        except OSError:
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            continue
-        mtime = info.st_mtime_ns
-        if mtime > newest_mtime:
-            newest, newest_mtime = path, mtime
-if newest is not None:
-    print(base64.b64encode(os.fsencode(newest)).decode("ascii"))
+    python3 - "$CODEX_HOME_DIR/sessions" "$CK_COMMON_DIR/ck-watcher.py" <<'PYEOF'
+import base64, os, runpy, sys
+helper = runpy.run_path(sys.argv[2])
+path = helper['latest_main_codex_rollout'](sys.argv[1])
+if path:
+    print(base64.b64encode(os.fsencode(path)).decode('ascii'))
 PYEOF
 }
 
-# Working directory of the most recent codex session (session_meta.cwd of the newest rollout)
+rollout_metadata() {  # $1=base64 path $2=cwd|id
+    [ -n "$1" ] || return 0
+    python3 - "$1" "$2" "$CODEX_HOME_DIR/sessions" "$CK_COMMON_DIR/ck-watcher.py" <<'PYEOF'
+import base64, os, re, runpy, sys
+try:
+    path = os.fsdecode(base64.b64decode(sys.argv[1], validate=True))
+except (ValueError, UnicodeError):
+    raise SystemExit(0)
+meta = runpy.run_path(sys.argv[4])['codex_metadata'](path, sys.argv[3])
+if meta is None:
+    raise SystemExit(0)
+value = meta.get(sys.argv[2])
+if sys.argv[2] == 'cwd':
+    sys.stdout.write(value + '.')
+elif isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,199}', value):
+    sys.stdout.write(value)
+PYEOF
+}
+
 latest_cwd() {
     local encoded
     if [ "$#" -gt 0 ]; then encoded="$1"; else encoded="$(latest_rollout)"; fi
-    [ -n "$encoded" ] || return 0
-    python3 - "$encoded" <<'PYEOF'
-import base64, json, os, sys
-try:
-    fh = open(os.fsdecode(base64.b64decode(sys.argv[1])), "rb")
-except OSError:
-    raise SystemExit(0)
-with fh:
-    for line in fh:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            payload = json.loads(line).get("payload") or {}
-        except Exception:
-            continue
-        cwd = payload.get("cwd") if isinstance(payload, dict) else None
-        if isinstance(cwd, str) and cwd:
-            sys.stdout.write(cwd + ".")
-            break
-PYEOF
+    rollout_metadata "$encoded" cwd
 }
 
 # How did the newest session's last turn end?
@@ -271,7 +254,7 @@ run_now() {
     fi
     command -v tmux  >/dev/null || { echo "codexc-daily: tmux is required" >&2; exit 1; }
     command -v python3 >/dev/null || { echo "codexc-daily: python3 is required" >&2; exit 1; }
-    local cwd name pane cmd rollout session_path pane_tool pane_command pane_path
+    local cwd name pane cmd rollout session_id session_path pane_tool pane_command pane_path
     if [ -f "$PAUSE_FILE" ]; then
         log "paused, skipping"
         notify "codexc-daily is paused, skipping"
@@ -336,6 +319,10 @@ run_now() {
             notify "Turn still active, not sending"
             return 0
         fi
+        if [ "$(latest_rollout)" != "$rollout" ]; then
+            log "main session selection changed while waiting; scheduled input suppressed"
+            return 0
+        fi
         if [ "$(last_turn_state "$rollout")" = "complete" ]; then
             log "session '$name' alive but last turn completed cleanly, nothing to rescue"
             notify "Last task already completed, skipping"
@@ -367,12 +354,17 @@ run_now() {
         return 0
     fi
     command -v codex >/dev/null || { echo "codexc-daily: codex CLI is required" >&2; return 1; }
+    session_id="$(rollout_metadata "$rollout" id)"
+    if [ -z "$session_id" ]; then
+        log "cold start skipped: cannot prove selected main session ID"
+        return 0
+    fi
     local run_env
     run_env="env CODEXC_TOOL=codex CODEXC_LOOP=0 CODEXC_AUTOMATED=1 CODEXC_ACTIVE_WINDOW=$(printf '%q' "$CODEXC_ACTIVE_WINDOW") CODEXC_ACTIVE_TZ=$(printf '%q' "${CODEXC_ACTIVE_TZ:-Asia/Shanghai}") PATH=$(printf '%q' "$PATH") CODEX_HOME=$(printf '%q' "$CODEX_HOME_DIR") CODEXC_MESSAGE=$(printf '%q' "$CODEXC_MESSAGE") CODEXC_AUTO_YES=$(printf '%q' "$CODEXC_AUTO_YES") CODEXC_EXTRA_RE=$(printf '%q' "$CODEXC_EXTRA_RE")"
     if bin="$(command -v codexc)"; then
-        cmd="$run_env $(printf '%q' "$bin") resume --last $(printf '%q' "$CODEXC_MESSAGE")"
+        cmd="$run_env $(printf '%q' "$bin") resume $(printf '%q' "$session_id") $(printf '%q' "$CODEXC_MESSAGE")"
     else
-        cmd="$run_env codex resume --last $(printf '%q' "$CODEXC_MESSAGE")"
+        cmd="$run_env codex resume $(printf '%q' "$session_id") $(printf '%q' "$CODEXC_MESSAGE")"
         log "codexc launcher not found, falling back to plain codex"
     fi
     (cd "$cwd" && ck_run_check) || return 0

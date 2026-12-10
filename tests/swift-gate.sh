@@ -26,14 +26,21 @@ run_bounded() {
     local pid=$!
     (
         # Killing this shell alone would orphan sleep, keeping captured output
-        # open until the deadline. Reap its timer before ending the watchdog.
-        trap 'for timer in $(jobs -p); do
-                  kill "$timer" 2>/dev/null
-                  wait "$timer" 2>/dev/null
-              done
-              exit 0' TERM INT
+        # open until the deadline. Keep the exact timer PID: jobs -p is not
+        # reliable while job control is disabled, and can leave the shell
+        # waiting for the timer after the healthy command already exited.
+        timer=""
+        stop_timer() {
+            if [ -n "$timer" ]; then
+                kill "$timer" 2>/dev/null
+                wait "$timer" 2>/dev/null
+            fi
+            exit 0
+        }
+        trap stop_timer TERM INT
         sleep "$limit" &
-        wait "$!"
+        timer=$!
+        wait "$timer"
         kill -9 "$pid" 2>/dev/null
     ) &
     local watchdog=$!

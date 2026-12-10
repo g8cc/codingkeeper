@@ -33,6 +33,10 @@ tests/run-all                            # 无参数就是 full
 
 quick 用于迭代，full 是提交与发布前完整离线门禁；pre-commit 固定 full。测试名以 `--list` 为准，不能把阶段与 audit 套件名称混用。
 
+`session-safety` 使用私有 HOME、真实 SQLite 关联、进程持有文件与假 tmux 返回值，验证误删保护、级联、双库失败/重试、运行中与被杀 disposable、daily 父子会话及多会话选择。它不调用模型，也不证明真实桌面清理结果；该套件新增时 full 清单为 57 个顶层检查。
+
+`native-startup` 是离线审计：使用假 CLI/tmux 和真实 PTY，覆盖加载标题等待、attach 失败、凭证隔离、分片终端查询、未提交草稿/换行、断开重连、登录门、取消与清理错误。它不会运行真实 Codex。新增后当前 full 清单为 58 个顶层检查，真实原生冒烟仍只出现在 manual 清单。
+
 所有 `*-audit.py` 自动接入，无需追加硬编码名单。新增测试须核对清单中能发现它。可选 `native-startup-smoke.py` 和 `benchmark-status.py` 属于人工入口，清单单独列出，不纳入默认套件；前者会启动真实 Codex，后者比较指定版本性能。
 
 报告中的检查数量是顶层命令/汇总行数，不是测试用例数。例如 2026-11-23 的 full
@@ -45,6 +49,21 @@ watchdog-deploy 的实装检查比较全部运行脚本与共享 helper，以及
 三个 launchd plist（比较解析后的配置，不要求 XML 排版一致）。只有两组均未部署时
 明确 SKIP；部分安装、整组缺失或内容漂移必须失败。离线夹具另覆盖逐文件缺失与漂移，
 但隔离 HOME 的 full 不能代替真实 HOME 的安装检查或 launchd 当前加载参数核对。
+
+## 可选原生终端验收
+
+```bash
+python3 tests/native-startup-smoke.py
+python3 tests/native-startup-smoke.py --exercise-input
+python3 tests/native-startup-smoke.py --exercise-input --local-fixture
+python3 tests/native-startup-smoke.py --mode direct --timeout 30
+```
+
+默认等待真正的输入或认证/信任界面，不以加载标题认定就绪；不会自动登录或确认信任门。`--exercise-input` 仅在输入编辑器可见后粘贴未提交的双行固定草稿，再 detach/reattach 并核对草稿保留；使用显式粘贴边界和原样 LF，禁止 tmux 将其替换为 Return，不发送 Enter。认证门或任何一步未取得证据均失败，不能用“启动可见”冒充输入/重连通过。
+
+使用私有 HOME、XDG 目录、项目及 tmux socket，并从允许列表构建环境，不继承 provider 凭证。`Artifacts:` 下保留各模式屏幕、终端字节和原子写入的 `report.json`；报告记录版本、各阶段、错误及最终清理。detach 时持续读取终端尾部输出，直至 attach 客户端退出。启动异常、SIGINT/SIGTERM 取消同样执行整体清理；清理期间再次取消只记录退出状态，允许有超时上限的清理完成，清理失败使结果非零；不终止其他用户的 tmux 服务。原生入口可能初始化 CLI 自身 daemon，不提交模型任务；这不证明模型响应、provider 恢复或桌面交互。
+
+`--local-fixture` 显式启用临时 loopback provider，仅将新建的私有项目标记为可信，以避开真实登录/信任门对终端验收的影响。它提供本地模型目录，拒绝所有非 GET 请求；任何模型请求尝试都会使验收失败，报告仅记录方法和路径，不保留请求体或凭证。结束时关闭本地服务。此模式运行真实 Codex/PTY，只证明终端输入与重连，不能替代真实 provider 或模型验收；不用夹具时出现登录门应保留失败边界。
 
 ## 隔离、报告与保留
 
@@ -76,16 +95,17 @@ SKIP 识别包括行首 `SKIP:` 和 unittest 的 skipped 汇总/逐项提示；�
 
 | 能力 | 套件 |
 |---|---|
+| Codex 原生连接身份与代际/传输绑定 | codex-rpc、session-binding；请求关联、辅助会话隔离、WebSocket 分片与有界失败、原样转发及清理；所选 Unix socket 符号链接兼容、普通文件/断链拒绝、外部入口保留；resume 权限继承、新建权限参数及提示分隔符保护 |
 | 队列与精确候选验收 | acceptance、leaf-runtime、leaves、burn-runtime、evidence-retention |
 | 工具会话与派生数据 | zcode-session、dsh-session、session-hygiene、relocation |
 | 时段、配额与人工会话 | window、zcode-window、watch-window、zcode-quota、interaction |
 | 启动、续命和日常调度 | startup、night-loop、loop-daily、tool-watchers |
-| TUI gate/review 中断与恢复 | runner-boundaries：阶段保留、审查预算、人工 halt 与长窗口等待 |
-| Codex 主/子会话隔离与 429 续跑 | codex-watch：文件发现、目录回退、loop、主回合发送及子 Agent 完成隔离 |
+| Gate/review 中断与恢复 | runner-boundaries：阶段与预算保留；review-leaf：精确候选、最终裁定、Codex/auto 只读证据读取与 ZCode 执行禁用、大小边界及 SIGTERM 后审查临时目录清理；burn-runtime：owner SIGKILL 后 worker/精确登记清理与 live sibling 登记保护 |
+| Codex 主/子会话隔离与 429 续跑 | codex-watch、pane-rollout：pane 进程文件归属、无证据拒绝历史回退、loop、主回合发送及子 Agent 完成隔离 |
 | Provider 配置切换后恢复 | provider-config、provider-supervisor、provider-headless：有效配置、Pi 凭证优先级和插值、dsh 分层补丁、exact resume、实际进程、草稿/归属/预算与任务连续性 |
 | 燃料、领域包和晨报 | prompts、fuel-extension、product-fuel |
 | 状态性能与日志 | status、quality-trend、log-location |
-| 部署与桌面 | watchdog-deploy、watchdog-install、install-deps、desktop、swift-gate |
+| 部署、版本制品与桌面 | release（源码 archive 校验、隔离安装/升级/回滚与状态保留）、watchdog-deploy、watchdog-install、install-deps、desktop、swift-gate |
 | Harness 自身与文档 | harness-runner、harness、isolate-cleanup、docs |
 
 共享队列、gate、review、迁移和登记在 `ck-common.sh` 维护；改共享规则必须核对 TUI/headless 两条实现。ZCode/dsh 协议均用假 CLI 回归，不能以本地协议测试承诺未来版本兼容。

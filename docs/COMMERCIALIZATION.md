@@ -21,8 +21,11 @@ CodingKeeper — 编码 Agent 的无人值守运行时（会话监督 + 任务�
    通用 provider 接口；secret 处理已全程避免落盘/进日志（审计通过）。
 4. **支持边界**: docs/OPERATIONS.md 的"情况→处理"表即 SLA 蓝本；
    park/通知语义已覆盖全部失败模式。
-5. **遥测与计量**: token 消耗已在 fuel 中可见（cc-switch 数据源）；
-   商业计量需独立于用户本机工具。
+5. **遥测与计量**: `ck fuel` 仍从 cc-switch 展示四工具的费用和请求数；另有项目级
+   `ck-usage.py` 账本，接入 headless worker/review/repair 和 Codex、Claude、Pi、OpenCode
+   原生 TUI 用量抽取，并按项目、叶子、阶段与工具记录。每项目可设请求数、输入/输出 token、
+   已知费用、未知费用请求数和并发上限。供应商未提供结构化回执时费用/token 保持 unknown；
+   真实在线供应商覆盖与费用准确性尚需验收，账本也不是集中式商业计费服务。
 
 ## 产品化功能候选（数据已就位，纯读取渲染）
 
@@ -34,14 +37,14 @@ CodingKeeper — 编码 Agent 的无人值守运行时（会话监督 + 任务�
 | 任务与状态 | queue.md（ready/review-needed/done 勾选） | 任务列表 + 打勾 |
 | 验收台账 | journal（时间戳 + 审查轮次 + gate 重试） | 交付历史 |
 | 运行/挂起 | loop.pid / loop.halt | 燃烧中 / 已熄火 徽标 |
-| 全局时间线 | ~/.codex/codexc-watch.log（带时间戳全事件） | 活动流 |
+| 全局时间线 | ~/.codingkeeper/codexc-watch.log（带时间戳全事件） | 活动流 |
 | 产出 | 各项目 git log | commit 流 |
-| token 消耗 | codexc fuel（cc-switch 数据源） | 燃料仪表 |
+| 四工具费用/请求数 | ck fuel（cc-switch 数据源） | 用量仪表；非统一 token 计量 |
+| 项目/叶子用量 | `.codingkeeper/usage.jsonl`（`ck-usage.py`） | worker/review/repair 请求、token、已知/未知费用；当前尚未集成到桌面/Web 面板 |
 
 - 发现机制: 项目登记表（~/.codingkeeper/projects）或扫描工作区根下含 .codingkeeper/ 的目录。
-- 落地形态: v1 = `keeper status --all` 文本看板（终端原生，成本低）; v2 = 本地 Web 面板
-  （只读 server 渲染聚合数据，商业化阶段）; v3 = 桌面/IDE 集成。
-- 触发时机: 多项目日常真实使用出现后再建（与 harness/文档同原则——数据先于面板）。
+- 已有形态：`ck status --all` 文本看板及 Swift 菜单栏；当前版本的实机交互需单独验收。
+- 后续候选：只读 Web 面板、IDE 集成。是否建设应由真实多项目使用需求驱动，不能把已有 CLI/桌面能力再当作未实现功能。
 
 ## 风险与依赖
 - 上游 Agent（codex/claude/opencode/pi/zcode/dsh）版本迭代快——

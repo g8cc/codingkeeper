@@ -25,18 +25,36 @@ tests/run-all --profile full --keep-artifacts --report /private/tmp/ck-release-r
 | 看门狗/launchd | 实际服务指向目标版本，人工 halt 不被清除 | 真实 launchd 调度与安装路径 |
 | 业务 gate 或浏览器 | 回到同一用户界面完成被修复流程 | 真实设备、浏览器及项目业务断言 |
 
-可选 `python3 tests/native-startup-smoke.py` 会启动真实 Codex/TUI，使用私有 HOME/socket 且不提交模型任务；可能触发 CLI 自身 daemon 初始化。只在适合的人工环境显式运行。真实模型自检可能消耗额度，应独立获得任务授权并记录工具版本、时间与结果。
+可选 `python3 tests/native-startup-smoke.py` 等待真实 Codex 的可用输入或认证界面；加 `--exercise-input` 会检查未提交的双行草稿与 detach/reattach，不发送 Enter，不自动登录或确认信任门。使用私有 HOME/XDG/socket 和不含继承凭证的环境；可能初始化 CLI 自身 daemon。保留 `Artifacts:` 中的版本、屏幕、字节流和 `report.json`，核对各阶段及 `cleanup_complete`，不能只看进程退出。离线 `native-startup` 审计不启动真实 CLI；原生入口只在适合的人工环境显式运行，详见 [测试指南](../tests/README.md)。`--exercise-input --local-fixture` 使用临时 loopback provider 和仅私有项目的信任配置验证真实 CLI 输入与重连；非 GET 请求被拒绝，模型请求尝试必须使结果失败。此结果不能替代真实 provider/模型验收；无夹具时的登录门失败也应保留。重复取消不得跳过有时限的最终清理。真实模型自检可能消耗额度，应独立获得任务授权并记录工具版本、时间与结果。
 
 ## 安装或部署
 
 1. 确定发布目标、当前运行实例和原版本备份。检查安装脚本将写到的路径及将操作的服务，不在测试阶段顺手安装。
 2. 先停止目标实例，或准备验证后的新 inode 再原子替换；禁止原地覆盖正在被 Bash 读取的脚本。
-3. 在已授权的部署范围运行安装操作。`install.sh` 负责安装入口与桌面编译，`packaging/install-watchdog.sh` 有独立服务影响；修改前阅读当前脚本，而不是照抄历史机器的服务路径。
+3. 在已授权的部署范围运行安装操作。`install.sh --no-desktop` 只更新 CLI 软链、明确跳过菜单栏二进制构建，适用于桌面进程仍运行而需要先修复 CLI/runtime 漂移的场景；无此参数时仍按默认行为构建桌面。`--with-tmux` 可与其组合。`packaging/install-watchdog.sh` 有独立服务影响；修改前阅读当前脚本，而不是照抄历史机器的服务路径。
 4. 比较全部 runtime 脚本与共享 helper，不能只比主 watchdog；核对三个已安装 plist
    及 launchd 当前加载参数。通过真实可执行路径、版本和用户视图确认生效。
    只看到仓库 HEAD 更新不能证明部署成功，磁盘副本更新也不证明长驻进程已重新加载。
 
 本仓库的 GitHub Actions 运行相同 full profile 并上传日志/报告；它不安装本机服务、不读取真实工具凭证、不发布制品。远端 CI 结果需要在推送后另行查看，创建 workflow 文件本身不代表 CI 已通过。
+
+## 版本化源码制品
+
+`packaging/release.py` 可将源码树封装成带版本、源码 revision、完整文件清单和 SHA-256 的自包含 tar.gz：
+
+```bash
+packaging/release.py build --output /private/tmp/codingkeeper-release
+packaging/release.py verify /private/tmp/codingkeeper-release/codingkeeper-<release-id>.tar.gz
+packaging/release.py install /private/tmp/codingkeeper-release/codingkeeper-<release-id>.tar.gz
+packaging/release.py list
+packaging/release.py rollback
+```
+
+构建器使用当前工作树（包括未提交内容），排除 Git 元数据、Keeper 运行状态、数据库、缓存和日志；release ID 同时包含 `VERSION`、Git revision 与源码树摘要。每个文件在 archive manifest 中单独校验，旁置 `.sha256` 校验整体压缩包。SHA-256 只能证明与配套摘要一致，不是发布者签名或来源认证；公开发布前必须从已审查、干净且通过 full 的源码构建并另行签名/发布。
+
+安装器将验证后的源码解到 `~/.codingkeeper/releases/<release-id>`，通过该版本内的 `install.sh --no-desktop` 激活 CLI；安装历史位于 `~/.codingkeeper/release-state.json`，此前版本保留供回滚。默认不覆盖桌面二进制、不改 tmux 配置、不重载 launchd；确需更新 tmux 配置才显式加 `--with-tmux`。Watchdog/launchd 仍须按前节单独审查和部署。升级失败时会尝试重新激活上一已记录版本；首次安装失败若发生在 installer 部分写入后，仍需检查 `~/.codex/bin`，不要将此流程当作事务式原子替换整个目录。
+
+可在隔离 HOME 做制品安装和 CLI 冒烟；它证明该制品可解包并由真实安装脚本激活，不证明用户正式 HOME、桌面、launchd 或模型在线健康。审计由 `release-audit` 覆盖制品完整性、危险路径、干净安装、升级、回滚和状态保留。
 
 ## 回滚与记录
 

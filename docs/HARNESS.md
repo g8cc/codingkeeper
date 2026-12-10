@@ -41,6 +41,8 @@ TUI：`ck codex` / `ck claude` / `ck pi` / `ck opencode` 经 `codexc` 创建或�
 
 Headless：`ck zcode run` / `ck dsh run` 经 `codexc-headless` 启动阻塞子进程。适配器解析结构化事件、保存会话 ID 并校验项目归属；恢复失败不能静默新建上下文。ZCode 的目录迁移必须同时处理持久化 cwd 和侧栏，见 [迁移清单](LOCAL-RENAME-2026-11-14.md)。
 
+TUI 发现使用已核验的原生会话绑定或目标 pane 进程树持有的会话文件；已提供 pane 身份却无打开文件证据时，不得退回唯一的历史项目候选。未指定 pane 的离线项目查询仍可接受唯一候选。Claude/Pi/OpenCode 的同目录多个候选不得按 mtime 选最新；OpenCode 及 daemon 无准确身份时保守等待/停靠，尚不等价于完整 pane/session 自动绑定。daily 同样排除子代理和歧义主会话，冷启动仅续接已选定的明确 ID。
+
 共享语义维护在 `ck-common.sh` / `ck-leaf.py`。通道共用任务目录与验收语义，但 TUI 回合事件、headless 进程监督和时段处理有各自实现，不能用一条通道的测试证明另一条已覆盖。
 
 ## 代码地图
@@ -53,6 +55,7 @@ Headless：`ck zcode run` / `ck dsh run` 经 `codexc-headless` 启动阻塞子�
 | 快照、指纹、验收事务与证据保留 | `ck-leaf.py` |
 | 队列离线结构核对 | `ck-leaves.py` |
 | 工具会话与协议 | `codexc-zcode-worker`、`codexc-dsh-worker`、`ck-zcode-session.py`、`ck-dsh-session.py` |
+| 明确自有会话清理与重试 | `ck-zcode-cleanup.py`；probe/review 共享，包含外键级联、双库写锁及活进程保护 |
 | 审查最终响应与进程监督 | `codexc-review-leaf`、`ck-review-process.py` |
 | 错误续命、provider 恢复与空闲交接 | `ck-watcher.py`、`ck-watch-tools.sh`、`ck-provider.py`、`ck-tool-supervisor.py`、`ck-night-loop.py` |
 | 时段、人工占用、配置和日志 | `ck-window.py`、`ck-interaction.py`、`ck-config.py`、`ck-log.py` |

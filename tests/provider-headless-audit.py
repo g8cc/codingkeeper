@@ -87,6 +87,10 @@ printf 'rc=%s' "$?"
                 self.assertEqual((self.world / 'sessions').read_text().splitlines(),
                                  ['exact-session', 'exact-session'])
                 self.assertEqual((self.world / 'prompts').read_text().count('original task; preserve all context'), 2)
+                rows = [json.loads(line) for line in (self.state / 'usage.jsonl').read_text().splitlines()]
+                expected_tools = ['dsh', 'dsh'] if tool == 'dsh' else ['dsh', 'dsh', 'zcode', 'zcode']
+                self.assertEqual([row['tool'] for row in rows], expected_tools)
+                self.assertEqual([row['phase'] for row in rows], ['worker'] * len(expected_tools))
 
     def test_config_changed_after_failure_is_seen_without_restarting_runner(self):
         out = self.shell(self.worker(change=False, failure='auth') + r'''
@@ -388,6 +392,56 @@ headless_record_quota_until "$(( $(date +%s) + 600 ))"; printf 'rc=%s' "$?"
                     adapter_stubs=False)
                 self.assertEqual(out, expected)
 
+    def test_headless_turn_records_exact_cli_tool_and_usage_phase(self):
+        binary = self.world / 'bin'
+        binary.mkdir()
+        cli = binary / 'codex'
+        cli.write_text('#!/bin/bash\nprintf \"CK_USAGE_INPUT_TOKENS: 11\\nCK_USAGE_OUTPUT_TOKENS: 7\\nTASK_RESULT: DONE\\n\"\n')
+        cli.chmod(0o755)
+        body = ('CODEXC_HEADLESS_CMD=codex\nPATH=' + shlex.quote(str(binary)) + ':$PATH\n'
+                + "headless_turn_once 'repair task' .codingkeeper/out 0 repair\n"
+                + "printf 'rc=%s' \"$?\"\n")
+        out = self.shell(body)
+        self.assertEqual(out, 'rc=0')
+        rows = [json.loads(line) for line in (self.state / 'usage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['tool'], rows[0]['phase']), ('codex', 'repair'))
+        self.assertEqual((rows[0]['input_tokens'], rows[0]['output_tokens']), (11, 7))
+        self.assertIsNone(rows[0]['cost_micros'])
+        self.assertEqual(rows[0]['cost_status'], 'unknown')
+
+    def test_usage_classifies_all_six_exact_lanes_without_guessing_shell_commands(self):
+        cases = (
+            (str(ROOT / 'codexc-zcode-worker'), '', 'zcode'),
+            (str(ROOT / 'codexc-dsh-worker'), '', 'dsh'),
+            ('codex exec --json -', '', 'codex'),
+            ('claude -p --output-format json', '', 'claude'),
+            ('pi --print', '', 'pi'),
+            ('opencode run --format json', '', 'opencode'),
+            ('bash -c \"codex exec\"', '', 'headless'),
+            ('custom-worker --provider claude', '', 'headless'),
+            ('custom-wrapper', 'claude', 'claude'),
+            ('codex exec', 'zcode', 'zcode'),
+        )
+        for command, configured, expected in cases:
+            with self.subTest(command=command, configured=configured):
+                override = ('CK_USAGE_TOOL=' + shlex.quote(configured) + '\n') if configured else ''
+                out = self.shell(override + 'CODEXC_HEADLESS_CMD=' + shlex.quote(command) +
+                    '\nvalue="$(headless_usage_tool)"; rc=$?; printf "%s:%s" "$value" "$rc"\n',
+                    adapter_stubs=False)
+                self.assertEqual(out, expected + ':0')
+
+    def test_invalid_explicit_usage_tool_blocks_request_before_worker_start(self):
+        marker = self.world / 'worker-started'
+        worker = self.world / 'worker'
+        worker.write_text('#!/bin/bash\ntouch ' + shlex.quote(str(marker)) + '\n')
+        worker.chmod(0o755)
+        out = self.shell('CK_USAGE_TOOL=not-a-tool\nCODEXC_HEADLESS_CMD=' + shlex.quote(str(worker)) +
+                         "\nheadless_turn_once task .codingkeeper/out 0 worker; printf 'rc=%s' \"$?\"\n")
+        self.assertEqual(out, 'rc=1')
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state / 'usage.jsonl').exists())
+
     def test_real_dsh_adapter_reloads_credentials_and_keeps_exact_session(self):
         self.dsh_adapter_case(False)
 
@@ -580,6 +634,12 @@ printf finished
         self.assertEqual(len(list((self.state / 'evidence').glob('*/accepted.json'))), 1)
         self.assertEqual((self.state / 'journal').read_text().count('accepted after'), 1)
         self.assertIn('- [x] original queued task', (self.state / 'queue.md').read_text())
+        rows = [json.loads(line) for line in (self.state / 'usage.jsonl').read_text().splitlines()]
+        # First queue worker succeeds. Both gate and post-review repair calls
+        # retain the repair phase across provider retries; reviewer callbacks
+        # in this regression are local stubs and make no provider request.
+        self.assertEqual([row['phase'] for row in rows],
+                         ['worker', 'repair', 'repair', 'repair', 'repair'])
 
 
 if __name__ == '__main__':

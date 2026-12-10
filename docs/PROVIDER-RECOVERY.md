@@ -18,9 +18,13 @@
 | Codex | 读取 `CODEX_HOME/config.toml`（默认 `~/.codex`）、项目配置、profile 与显式覆盖，包含实际使用的凭证；排除子 Agent，按主会话 ID resume，用独立进程绕开旧后台配置 |
 | Claude Code | 读取用户及项目 `.claude/settings*.json`、支持的显式 settings 和环境；加载最新连接环境，按 JSONL 的 sessionId resume，排除 sidechain |
 | Pi | 读取 `PI_CODING_AGENT_DIR` / `PI_DIR` / `~/.pi/agent` 的 settings、models 和 auth；凭证按 CLI、auth、models、内置 provider 环境的顺序判定，解析生效凭证及请求头中的环境引用。按原 JSONL 路径恢复，并显式指定当前 provider/model |
-| OpenCode | 读取 XDG 配置、项目配置及支持的环境覆盖，核验 SQLite 中的项目归属，按原 session ID 独立启动 |
+| OpenCode | 新建受管 TUI 时预先分配 pane/generation 专属 ID；读取 XDG 配置、项目配置及支持的环境覆盖，核验 SQLite 项目归属，按同一 ID 独立启动。显式 `--session <id>` 可精确绑定；无 ID 的 `--continue` / `-c` 无法证明 pane 身份，因此自动恢复 fail-closed |
 | ZCode | 读取实际 provider 配置，只有默认模型选择可判定时自动恢复；故障后通过原生 `/model` 切换同一 session，并核验持久选择后才发送原任务。若配置在 turn 前已更新，也会核对失败会话的旧模型选择与最新默认的差异；健康会话不因此自动换模型 |
 | dsh | 读取 settings、bundle、profile、`DSH_HOME/cordis.patch.yml` 和按参数顺序排列的 `--patch`，核对凭证引用及 `agent-default-model`；新进程加载最新环境，用原 session 文件续接 |
+
+Codex 的原生 app-server 会在启动时缓存 provider 连接设置。因此配置指纹变更后的自动恢复不会只重启 TUI 或复用旧 relay：所有用户输入、pane、halt、配置、会话归属和恢复预算检查通过后，Keeper 才关闭自己拥有的 relay/app-server，创建新的私有 app-server，并通过新 relay 恢复同一 thread。共享或外部 daemon 不在 Keeper 的停止范围内。新 backend 启动失败时旧 helper 与失败 helper 都会被回收，binding attempt 失效且不启动陈旧 TUI；失败仍保留可排障状态，不伪报恢复成功。
+
+Codex 经原生 relay 恢复已有 thread 时沿用该 thread 的权限。新建会话上的显式 sandbox/approval 选项不会重复作为远程 resume 的权限覆盖提交；Codex 会拒绝这种覆盖。此处理只在 relay 的 resume 命令上生效，保留 model、provider、目录、确切 ID 和提示分隔符后的原文。
 
 CLI 的确切续接和独立服务参数会先做本机能力核验。未知参数覆盖、模糊的多 provider 默认、凭证 shell 命令或坏配置可能无法安全核验；此时原任务和上下文保留，等待人工处理。文件变化不等于新 provider 已在线，实际可用性由恢复后的回合证明。
 
@@ -36,7 +40,7 @@ Pi 的 `$NAME` / `${NAME}` 引用、插值和 `$$` / `$!` 转义遵循原生解�
 | `CODEXC_PROVIDER_MAX_RESTARTS` | `2` | 连续失败期间允许尝试的新配置数量，最多 10 |
 | `CODEXC_PROVIDER_POLL` | `2` | 检查配置的间隔秒数 |
 
-TUI supervisor 只终止自己启动的 CLI 进程组，不根据项目 PID 文件杀进程。事件绑定 tool、pane、owner、物理项目和本次启动代际；旧错误与子 Agent 不触发新的恢复。用户未发送草稿、正在执行的回合和人工 halt 优先。headless 还遵守交互让位与运行窗口；等待期间不请求模型。
+TUI supervisor 只终止自己启动的 CLI 进程组，不根据项目 PID 文件杀进程。 自有 CLI 收到 TERM/KILL 后仅进行有界、非阻塞回收；即使内核暂未完成退出或清理报错，也恢复终端与信号处理器并移除本代 provider 状态，超时保持失败结果。事件绑定 tool、pane、owner、物理项目和本次启动代际；四工具事件还必须匹配本 supervisor 绑定的精确主会话身份（Claude/Pi 为受项目目录约束的 transcript，OpenCode 为经 SQLite 项目归属验证的 session ID）；旧错误与子 Agent 不触发新的恢复。用户未发送草稿、正在执行的回合和人工 halt 优先。headless 还遵守交互让位与运行窗口；等待期间不请求模型。
 
 TUI loop 将有归属、心跳新鲜的 provider 等待视为暂停，保留当前验收阶段，避免用户更新配置前先被普通错误宽限期、stall 或回合总时限挂起。`CODEXC_TURN_TIMEOUT` 默认 3600 秒；只扣除连续两次轮询均核验成功的等待区间，恢复后沿用剩余执行时间，不重新赠予整轮预算。新投喂单独计时。supervisor 消失、心跳陈旧、会话归属改变或工具实际在忙时，不再抵扣时间，正常超时保护继续生效；人工 halt、交互占用和运行窗口仍优先。headless 的瞬时故障仍保留原先有界退避，新配置可提前打断等待；认证和额度故障在配置不变时不自动请求。
 

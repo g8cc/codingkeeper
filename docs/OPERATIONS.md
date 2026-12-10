@@ -5,6 +5,13 @@
 > 面向使用者与维护者的完整行为手册。架构: **CodingKeeper** —— 编码 Agent 的无人值守运行时，
 > 两条驱动通道（TUI 投喂 / headless 子进程）共享同一套验收管线。
 
+## 会话清理失败或多会话停靠
+
+- 日志出现 `zcode cleanup deferred`：查看 `~/.codingkeeper/zcode-cleanup/` 的待清理请求及实际双库锁/schema/路径问题。修复可用性后 watchdog 会重试；确认范围后也可显式运行 `python3 ck-zcode-cleanup.py sweep`。不要删除请求伪装清理完成，不要对标题执行批量 DELETE。
+- 旧探针/审查标题不再代表可回收归属，worker 历史也不自动扫除。实际残留必须按 [排障手册](triage-playbook.md) 核对用户视图、实体与派生存储。
+- 同一项目多个 TUI 会话且没有准确进程文件证据时，自动流程不猜“最新会话”。保留任务并先确认目标 pane/session；不要通过缩短 mtime 窗口或手工勾选 done 绕过归属检查。
+- 本轮源码修复不自动更新运行中的 watchdog/daily；部署与真实用户验收仍按 [发布流程](RELEASE.md) 执行。
+
 ## 一、总览：两条通道，一套验收
 
 ```

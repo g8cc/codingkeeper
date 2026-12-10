@@ -1,5 +1,75 @@
 # Changelog
 
+## 2026-12-09 Codex 首回合原生用量计量（未发布）
+
+- 真实 production-loop 证据显示：loop 早于 TUI/session binding 启动，首个自动请求在无法取得精确 rollout 时已建立 usage 预留，最终只能如实记为 unknown；后续已绑定回合可精确计量。
+- 受管 Codex loop 现在在发送首个任务前等待当前 pane 的精确 thread/session-file binding（默认最多 30 秒，可配置 0–300 秒）；超时不预留、不发送。未受管 legacy pane 与显式调试 rollout 保持原路径。
+- 新增两个先红后绿回归：延迟 binding 后只记本轮增量、binding 超时不发请求；`tui-usage` 13/13，相关 startup/loop-daily/codex-watch/docs 套件通过。最新 full `/private/tmp/ck-closure-full-20261209-codex-first-usage-readiness.json` 为 64/64、exit 0，保留隔离 HOME 安装态两项 SKIP。
+
+
+## 2026-12-09 TUI supervisor 有界退出（未发布）
+
+- 真实 Pi 退出时曾停留在 Darwin 内核退出状态，Keeper 的阻塞 `waitpid` 使 supervisor 长时间残留。改为 SIGTERM/SIGKILL 后最多等待 3 秒的非阻塞回收，超时如实报错；helper/child 清理报错也继续关闭 PTY、恢复终端与信号处理器，并删除本代 provider 状态。
+- 新增旧红新绿回归，覆盖内核不返回子进程退出、stop 抛错仍清理 provider event/control，以及原有正常退出和 replacement 失败清理。
+
+## 2026-12-09 Codex provider backend 热刷新（未发布）
+
+- 修复 Codex 原生 app-server 在 provider 配置变更后仍缓存旧端点的问题：自动续接在所有 pane、输入、halt、配置和会话归属检查通过后，关闭 Keeper 自有 relay/app-server，创建新的私有 backend，再以原 thread ID 发送 `continue`；不重启或杀共享/外部 daemon。
+- replacement 启动失败时回收旧 helper、失败 helper、Unix socket 和 binding attempt，不启动连接旧 backend 的陈旧 TUI；旧 attempt 不能使新 attempt 失效。
+- 新增 transport 与 supervisor 回归：旧实现先红（transport 缺少 restart；监督器仍观测旧 backend），修复后 session-binding 26/26、provider-supervisor 46/46 通过。
+- 真实 Codex HTTP 401→恢复验收 `/private/tmp/ck-real-codex-two-pane-20261209-kiji4756/report.json`：等待 provider、配置指纹变更、真实恢复回合、原 thread ID/selector、用户配置未改和 cleanup 全部通过。
+
+## 2026-12-09 Codex 原会话恢复参数（未发布）
+
+- 修复原生 relay 将新建会话的显式 sandbox/approval 参数带到远程 resume，导致 Codex 在读取原会话前退出的问题；恢复沿用原 thread 权限，model、provider、目录与原 ID 保留，新建会话仍保留显式权限参数。
+- 回归覆盖分离/内联/短参数、自动权限模式、选项值及 `--` 后原样提示；旧实现 13 个分支失败，修复后 session-binding 24/24 通过。
+
+## 2026-12-09 Codex 原生 Unix 入口兼容（未发布）
+
+- 兼容 Codex 将所选 Unix 入口发布为 socket 符号链接的行为；仅解析该明确入口并固定实际 socket，普通文件与断链继续拒绝，关闭 relay 不删除外部入口或 socket。
+- `session-binding` 新增真实监听/转发及外部入口保留回归；旧实现失败，修复后通过。四套相邻审计共 89 项通过，真实 Codex 本地 relay 启动及退出也已验证。
+
+## 2026-12-09 Codex 审查证据读取（未发布）
+
+- 修复独立审查提示同时要求读取快照文件又禁止所有命令的冲突；Codex/auto 在只读沙箱中可用本地只读命令检查明确候选证据，继续禁止执行项目代码、测试、gate、构建、网络、写入和委托。ZCode 保持原生 Read/Glob/Grep 与 Bash 禁用。
+- 新增回归覆盖 Codex 和 auto 的证据读取许可、执行/写入边界及只读沙箱；真实旧实现已返回“文件读取需要命令，无法验收”的 `BUGS: 1`，修复前回归两分支失败。
+
+## 2026-12-09 Runner 崩溃后的进程登记清理（未发布）
+
+- `ck-review-process.py` 在确认 runner owner 消失后，先删除该 supervisor 自己的精确登记，再终止自有进程组；登记目录仅在为空时删除，避免强杀 runner 后留下 `.review-groups.*`。
+- `burn-runtime` 回归覆盖 runner SIGKILL 后 worker 与登记同时清理，以及同目录另一 live owner 的进程和登记字节不变；旧实现两条失败，修复后两条通过。
+
+## 2026-12-07 版本化源码制品（未发布）
+
+- 新增 `packaging/release.py`：从当前源码树生成含版本/revision/树摘要及逐文件清单的自包含 archive；校验压缩包摘要、manifest、文件模式和安全路径。
+- 隔离安装保存不可变版本目录与安装历史；支持升级、回滚及升级失败后恢复旧版本，默认不触碰桌面、tmux 或 launchd。
+- 新增 `release-audit` 回归，覆盖完整性篡改、路径穿越、干净安装、升级/回滚、安装失败恢复和 Keeper 状态保留。真实正式 HOME、GUI、launchd、签名和公开发布仍未验收。
+
+## 2026-12-07 Pane 会话归属与审计确定性（未发布）
+
+- Codex/Claude/Pi 已提供 pane 身份但无打开文件证据时，不再把项目目录唯一的历史会话绑定给当前 pane；空 pane PID 不触发目录回退，只有调用方未提供 pane 时才允许唯一项目查询。
+- 回归覆盖无证据 pane、空身份和多主会话；provider fake-TUI 持有自己的会话文件，确保 watcher 测试具备进程打开文件证据。loop/daily 审计显式禁用运行时段，避免机器时间使目标路径未执行。
+
+## 2026-12-07 安全安装收敛（未发布）
+
+- `install.sh` 新增 `--no-desktop`，可在菜单栏应用仍运行时更新 CLI 入口而不调用 Swift 编译器或覆盖现有桌面二进制；可与 `--with-tmux` 组合，未知参数明确拒绝。
+- 隔离安装回归先证明旧实现仍会调用 Swift 构建，再验证桌面文件字节不变、编译器未启动且 CLI helper 仍正确链接。
+
+## 2026-12-06 原生终端验收（未发布）
+
+- 原生启动冒烟改为等待可用输入/认证界面，修复加载标题提前结束等待、attach 退出仍报成功、异常启动遗漏整体清理和 daemon 清理失败被忽略的问题。
+- 从允许列表构建私有 HOME/XDG 环境，不继承 provider 凭证；分片终端查询可正确响应，取消也保存结构化结果，清理与复查错误不能伪装为成功。
+- 新增可选未提交双行草稿与 detach/reattach 验证，显式包裹粘贴协议并保留原样 LF，不发送 Enter；detach 持续读取尾部输出，重复取消也完成有时限的清理。提供显式本地 provider 夹具及零模型请求守卫；离线假 CLI/PTY 回归自动接入 full。真实模型、GUI 和长时验收仍独立记录，见 [原生验收计划](docs/plans/2026-12-06-native-tty-closure.md)。
+
+## 2026-12-06 会话安全与调度（未发布）
+
+- 停止按标题/年龄回收会话，probe/review 共享明确 root ID 的清理请求；CLI 返回 ID 后记录进程归属，运行中不删，异常结束后可重试，worker 和未知历史保守保留。
+- 共享清理启用外键级联，双库预先获取写锁；缺库、锁定和 schema 错误不再吞掉，失败请求原子保存并支持幂等对账。
+- daily 共用主会话元数据规则，排除子代理及多主会话歧义；冷启动续接明确 ID，等待中会话选择变化则不投喂。
+- TUI 选择优先使用目标 pane 进程文件证据，Claude/Pi/OpenCode 不再按最新时间挑选同目录多个候选；Codex 目录回退先拒绝歧义，再应用年龄窗口。daemon/SQLite 缺少精确身份时仍保守等待，未宣称完整自动绑定。
+- OpenCode 改为在新受管 TUI 启动前分配 pane/generation 专属 session ID；watcher 不再用项目下唯一历史记录猜当前会话。错误事件必须匹配该 ID，且 SQLite 归属需通过核验；无 ID 的 `--continue` / `-c` 保留原会话但不触发自动恢复。
+- 新增永久行为回归并替换错误的宽泛标题静态要求；修正商业化文档对 token、日志路径和已有面板能力的陈旧表述。验证及剩余实机/部署边界见 [收敛计划](docs/plans/2026-12-06-runtime-closure.md)。
+
 ## 2026-12-04 测试进程清理（未发布）
 
 - 暂停恢复的状态/心跳矩阵使用真实非 Git leaf 流程，移除只有忽略文件的空仓库带来的非目标 Git 盘点；慢 Git 回归在旧夹具下耗尽 15 秒、调整后保留原预算及全部原断言通过。

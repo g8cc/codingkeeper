@@ -31,7 +31,8 @@ class LoopDailyAudit(unittest.TestCase):
         marker = "# ---- dispatch" if script == "codexc-loop" else '\ncase "${1:-run}" in'
         source = source.rsplit(marker, 1)[0]
         config = dict(os.environ, CODEX_HOME=str(self.world), CODEXC_LOOP_NOTIFY="0",
-                      CODEXC_NOTIFY="0", CODEXC_LOOP_IDLE="0", CODEXC_BANNER="0")
+                      CODEXC_NOTIFY="0", CODEXC_LOOP_IDLE="0", CODEXC_BANNER="0",
+                      CODEXC_ACTIVE_WINDOW="")
         config.update(env)
         run = None
         pending_signal = None
@@ -545,7 +546,16 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
             path = self.world / "sessions" / (str(i) + ".jsonl")
             path.write_text(json.dumps({"payload": {"type": "session_meta", "cwd": str(self.world) if i == 0 else "/another/" + str(i)}}) + "\n")
             os.utime(path, (100 + i, 100 + i))
-        output = self.shell("codexc-loop", 'tmux() { printf "%s" "$PWD"; }; find_rollout audit')
+        binaries = self.world / "bin"
+        binaries.mkdir()
+        lsof = binaries / "lsof"
+        lsof.write_text('#!/bin/sh\nprintf "n%s\\n" "$AUDIT_OPEN_FILE"\n')
+        lsof.chmod(0o755)
+        output = self.shell("codexc-loop",
+                            'tmux() { case "$*" in *pane_current_path*) printf "%s" "$PWD";; '
+                            '*pane_pid*) printf 999999999;; esac; }; find_rollout audit',
+                            PATH=str(binaries) + os.pathsep + os.environ['PATH'],
+                            AUDIT_OPEN_FILE=str(self.world / "sessions/0.jsonl"))
         self.assertEqual(output, str(self.world / "sessions/0.jsonl"))
 
     def test_daily_error_completion_is_rescue_candidate(self):
@@ -577,10 +587,154 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
                     db.execute('CREATE TABLE session_message (session_id TEXT, type TEXT, seq INTEGER, data TEXT)')
                     db.execute('INSERT INTO session_message VALUES (?,?,?,?)',
                                ('s', 'assistant', 7, json.dumps(dict(finish='stop', content=[dict(type='text', text='TASK_RESULT: DONE')]))))
-                env = dict(CODEXC_TOOL='opencode', OPENCODE_DATA_DIR=str(folder))
-                self.assertEqual(self.shell('codexc-loop', 'opencode_active_session "$PWD"', **env), 's')
+                generation = 'a' * 32
+                state = dict(tool='opencode', pane='%1', owner='900001', project=os.path.realpath(self.world),
+                             generation=generation, pid=os.getpid(), session_id='s', session_pending=False)
+                (self.world / '.codingkeeper/provider-supervisor-1.json').write_text(json.dumps(state))
+                binaries = self.world / 'bin'
+                binaries.mkdir(exist_ok=True)
+                tmux = binaries / 'tmux'
+                tmux.write_text('''#!/bin/sh
+case "$*" in
+  *pane_current_path*) printf "%s" "$AUDIT_PROJECT" ;;
+  *@codexc_owner*) printf 900001 ;;
+  *pane_pid*) printf 900001 ;;
+esac
+''')
+                tmux.chmod(0o755)
+                env = dict(CODEXC_TOOL='opencode', OPENCODE_DATA_DIR=str(folder),
+                           CK_PROVIDER_GENERATION=generation, AUDIT_PROJECT=str(self.world),
+                           PATH=str(binaries) + os.pathsep + os.environ['PATH'])
+                self.assertEqual(self.shell('codexc-loop', 'find_rollout_opencode %1', **env), 's')
                 self.assertEqual(self.shell('codexc-loop', 'turn_status_opencode s .codingkeeper/msg', **env), 'clean')
                 self.assertEqual((self.world / '.codingkeeper/msg').read_text(), 'TASK_RESULT: DONE')
+
+    def test_opencode_watcher_does_not_bind_the_only_historical_project_session(self):
+        import sqlite3
+        database = self.world / 'opencode.db'
+        with sqlite3.connect(database) as db:
+            db.execute('CREATE TABLE session_v2 (id TEXT, directory TEXT, time_updated INTEGER)')
+            db.execute('INSERT INTO session_v2 VALUES (?,?,?)',
+                       ('ses_historical_fixture', str(self.world), 1))
+        binaries = self.world / 'bin'
+        binaries.mkdir()
+        tmux = binaries / 'tmux'
+        tmux.write_text('''#!/bin/sh
+case "$*" in
+  *pane_current_path*) printf "%s" "$PWD" ;;
+  *@codexc_owner*) printf 900001 ;;
+  *pane_pid*) printf 900001 ;;
+esac
+''')
+        tmux.chmod(0o755)
+        env = dict(CODEXC_TOOL='opencode', OPENCODE_DATA_DIR=str(self.world),
+                   PATH=str(binaries) + os.pathsep + os.environ['PATH'])
+        self.assertEqual(self.shell('codexc-loop', 'find_rollout_opencode %1 || true', **env), '',
+                         'a unique project history row is not proof that this pane owns it')
+
+    def test_opencode_watcher_uses_only_live_matching_generation_session_id(self):
+        import sqlite3
+        database = self.world / 'opencode.db'
+        with sqlite3.connect(database) as db:
+            db.execute('CREATE TABLE session_v2 (id TEXT, directory TEXT, time_updated INTEGER)')
+            db.execute('INSERT INTO session_v2 VALUES (?,?,?)',
+                       ('ses_historical_fixture', str(self.world), 1))
+        generation = 'a' * 32
+        state = dict(tool='opencode', pane='%1', owner='900001', project=os.path.realpath(self.world),
+                     generation=generation, pid=os.getpid(), session_id='ses_exact_fixture', session_pending=True)
+        state_path = self.world / '.codingkeeper/provider-supervisor-1.json'
+        state_path.write_text(json.dumps(state))
+        binaries = self.world / 'bin'
+        binaries.mkdir(exist_ok=True)
+        tmux = binaries / 'tmux'
+        tmux.write_text('''#!/bin/sh
+case "$*" in
+  *pane_current_path*) printf "%s" "$PWD" ;;
+  *@codexc_owner*) printf 900001 ;;
+  *pane_pid*) printf 900001 ;;
+esac
+''')
+        tmux.chmod(0o755)
+        env = dict(CODEXC_TOOL='opencode', OPENCODE_DATA_DIR=str(self.world),
+                   CK_PROVIDER_GENERATION=generation,
+                   PATH=str(binaries) + os.pathsep + os.environ['PATH'])
+        self.assertEqual(self.shell('codexc-loop', 'find_rollout_opencode %1', **env), 'ses_exact_fixture')
+        state['generation'] = 'b' * 32
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(self.shell('codexc-loop', 'find_rollout_opencode %1 || true', **env), '',
+                         'a previous pane generation cannot donate its session identity')
+
+    def test_claude_and_pi_managed_watchers_select_only_bound_generation_sessions(self):
+        generation = 'a' * 32
+        for tool in ('claude', 'pi'):
+            with self.subTest(tool=tool):
+                if tool == 'claude':
+                    root = self.world / 'claude' / 'projects' / str(self.world).replace('/', '-').replace('.', '-')
+                    session_file = root / 'exact.jsonl'
+                    stale_file = root / 'historical.jsonl'
+                    current = {'type': 'user', 'sessionId': 'exact-session', 'cwd': str(self.world),
+                               'message': {'role': 'user', 'content': 'current'}}
+                    old = {'type': 'user', 'sessionId': 'historical-session', 'cwd': str(self.world),
+                           'message': {'role': 'user', 'content': 'old'}}
+                    env_tool = dict(CLAUDE_CONFIG_DIR=str(self.world / 'claude'))
+                    command = 'find_rollout_claude %1'
+                else:
+                    root = self.world / 'pi' / 'sessions' / ('-' + str(self.world).replace('/', '-') + '-')
+                    session_file = root / 'exact.jsonl'
+                    stale_file = root / 'historical.jsonl'
+                    current = {'type': 'session', 'id': 'exact-session', 'cwd': str(self.world)}
+                    old = {'type': 'session', 'id': 'historical-session', 'cwd': str(self.world)}
+                    env_tool = dict(PI_DIR=str(self.world / 'pi'))
+                    command = 'find_rollout_pi %1'
+                root.mkdir(parents=True)
+                session_file.write_text(json.dumps(current) + '\n')
+                stale_file.write_text(json.dumps(old) + '\n')
+                state = dict(tool=tool, pane='%1', owner='900001', project=os.path.realpath(self.world),
+                             generation=generation, pid=os.getpid(), session_id='exact-session', session_pending=False)
+                state_path = self.world / '.codingkeeper/provider-supervisor-1.json'
+                state_path.write_text(json.dumps(state))
+                binaries = self.world / 'bin'
+                binaries.mkdir(exist_ok=True)
+                tmux = binaries / 'tmux'
+                tmux.write_text('''#!/bin/sh
+case "$*" in
+  *pane_current_path*) printf "%s" "$AUDIT_PROJECT" ;;
+  *@codexc_owner*) printf 900001 ;;
+  *pane_pid*) printf 900001 ;;
+esac
+''')
+                tmux.chmod(0o755)
+                env = dict(CODEXC_TOOL=tool, CK_PROVIDER_GENERATION=generation, AUDIT_PROJECT=str(self.world),
+                           PATH=str(binaries) + os.pathsep + os.environ['PATH'], **env_tool)
+                self.assertEqual(os.path.realpath(self.shell('codexc-loop', command, **env)), os.path.realpath(session_file))
+                state['generation'] = 'b' * 32
+                state_path.write_text(json.dumps(state))
+                self.assertEqual(self.shell('codexc-loop', command + ' || true', **env), '')
+
+    def test_opencode_explicit_session_must_exist_under_the_bound_project(self):
+        import sqlite3
+        generation = 'a' * 32
+        with sqlite3.connect(self.world / 'opencode.db') as db:
+            db.execute('CREATE TABLE session_v2 (id TEXT, directory TEXT, time_updated INTEGER)')
+            db.execute('INSERT INTO session_v2 VALUES (?,?,?)',
+                       ('ses_other_project', str(self.world / 'elsewhere'), 1))
+        state = dict(tool='opencode', pane='%1', owner='900001', project=os.path.realpath(self.world),
+                     generation=generation, pid=os.getpid(), session_id='ses_other_project', session_pending=False)
+        (self.world / '.codingkeeper/provider-supervisor-1.json').write_text(json.dumps(state))
+        binaries = self.world / 'bin'
+        binaries.mkdir()
+        tmux = binaries / 'tmux'
+        tmux.write_text('''#!/bin/sh
+case "$*" in
+  *pane_current_path*) printf "%s" "$PWD" ;;
+  *@codexc_owner*) printf 900001 ;;
+esac
+''')
+        tmux.chmod(0o755)
+        env = dict(CODEXC_TOOL='opencode', OPENCODE_DATA_DIR=str(self.world), CK_PROVIDER_GENERATION=generation,
+                   PATH=str(binaries) + os.pathsep + os.environ['PATH'])
+        self.assertEqual(self.shell('codexc-loop', 'find_rollout_opencode %1 || true', **env), '',
+                         'a session id alone cannot cross project boundaries')
 
     def test_opencode_in_place_stream_completion_changes_cache_key(self):
         import sqlite3
@@ -682,25 +836,61 @@ cat .codingkeeper/journal 2>/dev/null || true
 ''', CODEXC_LOOP_STALL="5", CODEXC_TURN_TIMEOUT="30")
         self.assertIn("accepted after", output)
 
+    def provider_tmux(self):
+        binaries = self.world / 'bin'
+        binaries.mkdir(exist_ok=True)
+        tmux = binaries / 'tmux'
+        tmux.write_text('''#!/bin/bash
+# This fixture is polled repeatedly by the actual supervisor. Its fixed
+# answers need no Python process for each owner/tool/project/screen lookup.
+case "$1" in
+    show-option)
+        case "${!#}" in
+            @codexc_owner) printf '%s\\n' "$AUDIT_DRIVER_PID" ;;
+            @codexc_tool) printf '%s\\n' "$CODEXC_TOOL" ;;
+            @codexc_project) pwd -P ;;
+            *) printf '\\n' ;;
+        esac ;;
+    capture-pane)
+        if [ -e .codingkeeper/busy ]; then
+            printf 'esc to interrupt\\n'
+        else
+            printf 'ctrl+p commands\\n'
+        fi ;;
+esac
+''')
+        tmux.chmod(0o755)
+        return tmux
+
+    def test_provider_tmux_fixture_does_not_start_python_for_each_poll(self):
+        tmux = self.provider_tmux()
+        environment = {'PATH': str(self.world / 'no-interpreters'),
+                       'AUDIT_DRIVER_PID': '4321', 'CODEXC_TOOL': 'codex'}
+        cases = [('show-option', '@codexc_owner', '4321'),
+                 ('show-option', '@codexc_tool', 'codex'),
+                 ('show-option', '@codexc_project', str(self.world.resolve())),
+                 ('show-option', '@unrelated', ''),
+                 ('capture-pane', 'unused', 'ctrl+p commands')]
+        for command, option, expected in cases:
+            with self.subTest(command=command, option=option):
+                result = subprocess.run([str(tmux), command, '-p', '-v', '-t', '%1', option],
+                                        env=environment, cwd=self.world, capture_output=True,
+                                        text=True, timeout=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+        (self.world / '.codingkeeper/busy').touch()
+        result = subprocess.run([str(tmux), 'capture-pane', '-p', '-t', '%1'],
+                                env=environment, cwd=self.world, capture_output=True,
+                                text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'esc to interrupt')
+
     def provider_timeline(self, steps, tasks=('task',), **environment):
         self.write_rollout([])
         state = self.world / '.codingkeeper'
         (state / 'queue.md').write_text('## ready\n' + ''.join('- [ ] ' + task + '\n' for task in tasks))
         (state / 'timeline.json').write_text(json.dumps(steps))
-        binaries = self.world / 'bin'
-        binaries.mkdir(exist_ok=True)
-        tmux = binaries / 'tmux'
-        tmux.write_text('''#!/usr/bin/env python3
-import os, sys
-from pathlib import Path
-if sys.argv[1] == 'show-option':
-    print({'@codexc_owner': os.environ['AUDIT_DRIVER_PID'],
-           '@codexc_tool': os.environ['CODEXC_TOOL'],
-           '@codexc_project': str(Path.cwd().resolve())}.get(sys.argv[-1], ''))
-elif sys.argv[1] == 'capture-pane':
-    print('esc to interrupt' if Path('.codingkeeper/busy').exists() else 'ctrl+p commands')
-''')
-        tmux.chmod(0o755)
+        binaries = self.provider_tmux().parent
         (self.world / 'timeline.py').write_text('''import json, os, sys, time
 from pathlib import Path
 state = Path('.codingkeeper')

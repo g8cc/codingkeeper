@@ -138,10 +138,22 @@ headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
     def test_worker_manual_halt_reaps_group(self):
         out = self.shell(r'''
 CODEXC_HEADLESS_CMD='sleep 45 >/dev/null 2>&1 & echo $! > .codingkeeper/orphan.pid; sleep 45'
-(sleep 1; touch .codingkeeper/loop.halt) &
-headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
+(
+    ready=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [ -s .codingkeeper/orphan.pid ]; then ready=1; break; fi
+        sleep 0.05
+    done
+    if [ "$ready" = 1 ]; then touch .codingkeeper/loop.halt; exit 0; fi
+    touch .codingkeeper/loop.halt
+    exit 1
+) &
+halt_pid=$!
+headless_turn task .codingkeeper/out; turn_rc=$?
+wait "$halt_pid"; halt_rc=$?
+printf 'rc=%s ready=%s' "$turn_rc" "$halt_rc"
 ''')
-        self.assertEqual(out, 'rc=125')
+        self.assertEqual(out, 'rc=125 ready=0')
         self.assert_stopped()
 
     def test_killed_runner_cannot_leave_worker_running(self):
@@ -161,6 +173,52 @@ headless_turn task .codingkeeper/out
         process.kill(); process.wait(timeout=5)
         time.sleep(2)
         self.assert_stopped()
+        self.assertEqual(list(self.state.glob('.review-groups.*')), [],
+                         'a dead runner must not leave process registrations behind')
+
+    def test_owner_crash_preserves_live_sibling_registration(self):
+        directory = self.state / '.review-groups.shared'
+        directory.mkdir()
+        token = 'owned-test-registry'
+        owner = subprocess.Popen(['sleep', '45'])
+        helpers = []
+        try:
+            for owner_pid in (owner.pid, os.getpid()):
+                helper = subprocess.Popen(
+                    ['python3', str(ROOT / 'ck-review-process.py'), 'launch',
+                     str(directory), token, 'sleep', '45'],
+                    cwd=self.world, env=dict(self.env, CK_PROCESS_OWNER_PID=str(owner_pid)),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                helpers.append(helper)
+                self.processes.append(helper)
+            deadline = time.monotonic() + 8
+            while len(list(directory.glob('*.json'))) < 2 and time.monotonic() < deadline:
+                time.sleep(.05)
+            crashed, live = helpers
+            crashed_record = directory / (str(crashed.pid) + '.json')
+            live_record = directory / (str(live.pid) + '.json')
+            self.assertTrue(crashed_record.exists())
+            self.assertTrue(live_record.exists())
+            before = live_record.read_bytes()
+            owner.kill()
+            owner.wait(timeout=5)
+            crashed.wait(timeout=8)
+            self.assertEqual(crashed.returncode, -signal.SIGKILL)
+            self.assertFalse(crashed_record.exists(),
+                             'the orphan supervisor must remove its exact registration')
+            self.assertIsNone(live.poll(), 'another live owner must keep running')
+            self.assertEqual(live_record.read_bytes(), before,
+                             'crash cleanup must preserve the live sibling identity')
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+            owner.wait(timeout=5)
+            result = subprocess.run(
+                ['python3', str(ROOT / 'ck-review-process.py'), 'cleanup', str(directory), token],
+                cwd=self.world, env=self.env, capture_output=True, text=True, timeout=8)
+            for helper in helpers:
+                helper.wait(timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_automatic_entry_refuses_missing_gate_before_any_worker(self):
         env = self.env.copy(); env.pop('CODEXC_REQUIRE_GATE')

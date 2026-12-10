@@ -10,6 +10,10 @@
 
 六工具的有效 provider 配置变更恢复使用共享适配层；四种 TUI 保留原 pane 并 exact resume，ZCode/dsh 在共享 headless turn 保留任务和 session。未知或模糊配置保留现场，具体路径、控制参数与真实服务边界见 [provider 自动恢复](PROVIDER-RECOVERY.md)。新增覆盖为 provider-config、provider-supervisor、provider-headless。
 
+四种 TUI 均按 pane/generation 精确绑定主会话：Codex 使用原生 RPC 观察，Claude 与 Pi 为受管新 TUI 分配唯一 ID，OpenCode 分配唯一 session ID。watcher 只接受当前代际的精确身份；不会把“项目目录下唯一的历史 session”当成当前 pane。无 ID 的 `--continue` / `-c` 无法证明归属，自动 provider 恢复会 fail-closed；恢复已有会话应使用该工具支持的显式 ID 参数。
+
+独立审查只检查明确叶子的 baseline/candidate manifests、diff、blobs 和记录的 gate 输出。Codex（含 auto 选择）通过只读沙箱中的本地只读命令读取这些证据；不得执行项目代码、测试、gate、构建或网络请求，不得修改文件或委托。ZCode 使用原生 Read/Glob/Grep，继续禁用 Bash 和已知写入/委托工具。提示词限制与工具禁用不构成完整 OS 隔离，runner 仍核对候选指纹。
+
 | 工具 | 通道与入口 | 本轮离线覆盖 | 主要套件 |
 |---|---|---|---|
 | Codex | TUI：`codexc` / `ck codex` | 启动、当前轮完成/中止、重试、队列/gate/review、清理 | startup、loop-daily、四工具 integration、faultinjection |
@@ -18,6 +22,22 @@
 | OpenCode | TUI：`ck opencode` | SQLite 会话/完成读取、特殊路径、稀疏序号、原地流更新、错误续命、验收 | startup、loop-daily、tool-watchers、integration |
 | ZCode | headless：`ck zcode run` / `zcodec` | sess_ ID、首次失败/超时续接、最终结果隔离、quota/auth、窗口/复燃、独立审查 | zcode-session、zcode-quota、zcode-window、watch-window、review-leaf |
 | dsh | headless：`ck dsh run` / `dshc` | JSON 会话归属、原子保存/续接、超时前保存、final 隔离、失败分类、退出码及损坏文件 | dsh-session、edges、共享 headless integration |
+
+## 统一用量台账
+
+`ck-usage.py` 将受管 headless worker/review/repair 与受支持 TUI 回合记入项目
+`.codingkeeper/usage.jsonl`，保留工具、阶段、叶子、请求数、token 和费用状态；敏感 prompt、命令行与凭证不写入账本。
+Codex、Claude、Pi、OpenCode TUI 从各自原生会话记录抽取本轮增量；ZCode/dsh 等没有结构化 usage 回执时按 unknown 记录，不将未知记作零。受管 Codex loop 在投递首个任务前等待当前 pane 的精确 thread/session-file binding（默认最多 30 秒，可用 `CODEXC_NATIVE_READY_TIMEOUT` 调整，范围 0–300 秒）；超时不预留请求、不发送任务。未受管 legacy pane 与显式 `CODEXC_LOOP_ROLLOUT` 调试入口维持原行为。
+
+查看项目汇总：
+
+```bash
+python3 ck-usage.py summary --project /path/to/project
+```
+
+可选 `.codingkeeper/usage-budget.json` 设置 `max_requests`、`max_input_tokens`、`max_output_tokens`、
+`max_cost_micros`、`max_unknown_cost_requests`、`max_concurrent`。预算在每次受管调用准入时检查；
+线上真实供应商回执的覆盖率/准确性仍需按 G03 的真实验收单独验证。`ck fuel` 是独立的 cc-switch 汇总，不等同于该项目账本。
 
 dsh 协议已按本机安装的 dsh-headless 源码及 README 核对：`--json` 首事件为 session（sessionId/cwd），末事件为 final（text），turn_end.reason 与进程退出码共同表示成功。旧版本或自定义 profile 缺少该协议时适配器明确报错。ZCode 同样需要已核对的 stream-json 协议；离线假 CLI 无法证明未来版本保持兼容。
 

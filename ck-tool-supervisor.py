@@ -13,6 +13,7 @@ import select
 import shutil
 import signal
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -21,10 +22,20 @@ import termios
 import threading
 import time
 import tty
+import uuid
 
 
 def provider():
     spec = importlib.util.spec_from_file_location('ck_provider', Path(__file__).with_name('ck-provider.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def session_binding():
+    path = Path(__file__).with_name('ck-session.py')
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('ck_session', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -115,6 +126,14 @@ def record_event(tool, pane, owner, source, event, state):
     if state == 'error' and control.get('handled_source') == source and control.get('handled_event') == event:
         return 75
     data = dict(expected, source=source, event=event, state=state, observed_at=time.time())
+    if tool == 'opencode' and (not control.get('session_id') or source != control['session_id']):
+        return 0
+    if tool in ('claude', 'pi'):
+        session_id = control.get('session_id')
+        if not isinstance(session_id, str) or not session_id:
+            return 0
+        if _native_session_file_id(tool, source, expected['project']) != session_id:
+            return 0
     previous = read_state(state_path(pane))
     if matches(previous, expected) and all(previous.get(key) == data[key] for key in ('source', 'event', 'state')):
         data['observed_at'] = previous.get('observed_at', data['observed_at'])
@@ -190,10 +209,19 @@ def stop(child):
                 os.waitpid(child, os.WNOHANG)
             except ChildProcessError:
                 pass
-    try:
-        os.waitpid(child, 0)
-    except ChildProcessError:
-        pass
+    # A Darwin process can remain in kernel exit even after KILL. Never
+    # leave the supervisor blocked in waitpid: restore the terminal and state
+    # while reporting that this exact owned child could not yet be reaped.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            if os.waitpid(child, os.WNOHANG)[0]:
+                return
+        except ChildProcessError:
+            return
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired('owned CLI process group', 3)
+        time.sleep(.025)
 
 
 def resize(master):
@@ -208,21 +236,219 @@ def emit(message):
     os.write(1, ('\r\n[CodingKeeper] ' + message + '\r\n').encode())
 
 
+def opencode_session(command):
+    """Return a pane-owned OpenCode ID; never infer it from project history."""
+    args = list(command[1:])
+    explicit = ''
+    ambiguous = False
+    subcommands = {'acp', 'agent', 'api', 'auth', 'debug', 'export', 'import', 'mcp', 'mini',
+                   'models', 'plugin', 'reload', 'run', 'serve', 'service', 'session', 'stats',
+                   'uninstall', 'update', 'upgrade'}
+    value_options = {'--server', '--prompt', '--log-level', '--completions'}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ('--', '--help', '-h', '--version', '-v'):
+            return '', False
+        if arg in ('--session', '-s'):
+            if index + 1 < len(args):
+                explicit = args[index + 1]
+                index += 1
+            else:
+                return '', False
+        elif arg.startswith('--session=') or arg.startswith('-s='):
+            explicit = arg.split('=', 1)[1]
+        elif arg in ('--continue', '-c', '--last'):
+            ambiguous = True
+        elif arg in value_options:
+            if index + 1 >= len(args):
+                return '', False
+            index += 1
+        elif arg.startswith('--') and '=' in arg:
+            pass
+        elif arg.startswith('-'):
+            pass
+        elif arg in subcommands or Path(arg).is_dir():
+            return '', False
+        index += 1
+    if explicit:
+        return explicit, False
+    if ambiguous:
+        return '', False
+    return 'ses_' + uuid.uuid4().hex, True
+
+
+def _native_session_file_id(tool, source, cwd):
+    """Read one exact Claude/Pi JSONL session identity from a bounded header."""
+    try:
+        path = Path(source)
+        project = os.path.realpath(cwd)
+        if tool == 'claude':
+            root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects'
+            form = project.replace('/', '-').replace('.', '-')
+        elif tool == 'pi':
+            root = Path(os.environ.get('PI_DIR') or os.environ.get('PI_CODING_AGENT_DIR') or Path.home() / '.pi/agent') / 'sessions'
+            form = '-' + project.replace('/', '-') + '-'
+        else:
+            return ''
+        if not path.is_absolute() or path.parent.resolve() != (root / form).resolve():
+            return ''
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return ''
+            for _ in range(12):
+                line = stream.readline(65537)
+                if not line or len(line) > 65536:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if tool == 'claude':
+                    if row.get('isSidechain'):
+                        return ''
+                    sid, project = row.get('sessionId'), row.get('cwd')
+                elif tool == 'pi' and row.get('type') == 'session':
+                    sid, project = row.get('id'), row.get('cwd')
+                else:
+                    continue
+                if (isinstance(sid, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,256}', sid)
+                        and isinstance(project, str) and os.path.realpath(project) == os.path.realpath(cwd)):
+                    return sid
+    except (OSError, ValueError, TypeError):
+        return ''
+    return ''
+
+
+def native_session(tool, command, cwd):
+    """Return (exact session ID, inject --session-id) for Claude/Pi TUI commands."""
+    if tool not in ('claude', 'pi') or not command:
+        return '', False
+    args = list(command[1:])
+    explicit = ''
+    identity_requested = False
+    ambiguous = False
+    if tool == 'claude':
+        subcommands = {'agents', 'auth', 'config', 'doctor', 'help', 'hooks', 'ide', 'install',
+                       'login', 'logout', 'mcp', 'memory', 'migrate', 'permissions', 'plugin',
+                       'setup', 'skills', 'update'}
+        value_options = {'--session-id', '--resume', '-r', '--model', '--settings', '--agent',
+                         '--append-system-prompt', '--system-prompt', '--debug', '--effort'}
+        id_options = {'--session-id'}
+        resume_options = {'--resume', '-r'}
+        continue_options = {'--continue', '-c'}
+    else:
+        subcommands = {'auth', 'install', 'list', 'remove', 'uninstall', 'update', 'config'}
+        value_options = {'--session-id', '--session', '--resume', '-r', '--model', '--provider',
+                         '--system-prompt', '--append-system-prompt', '--thinking', '--extension', '-e',
+                         '--skill', '--prompt-template', '--theme', '--mcp-config', '--name', '-n'}
+        id_options = {'--session-id'}
+        resume_options = {'--session', '--resume', '-r'}
+        continue_options = {'--continue', '-c'}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name, separator, inline = arg.partition('=')
+        if arg in ('--help', '-h', '--version', '-v'):
+            return '', False
+        if not arg.startswith('-') and arg in subcommands:
+            return '', False
+        if arg in ('--print', '-p'):
+            return '', False
+        if name in id_options:
+            identity_requested = True
+            if separator:
+                explicit = inline
+            elif index + 1 < len(args):
+                explicit = args[index + 1]
+                index += 1
+            else:
+                return '', False
+        elif name in resume_options:
+            identity_requested = True
+            if separator:
+                explicit = inline
+            elif index + 1 < len(args) and not args[index + 1].startswith('-'):
+                value = args[index + 1]
+                if tool == 'pi' and name in ('--session', '--resume') and Path(value).is_file():
+                    explicit = _native_session_file_id(tool, value, cwd)
+                else:
+                    explicit = value
+                index += 1
+            else:
+                ambiguous = True
+        elif name in continue_options:
+            ambiguous = True
+        elif name in value_options and not separator:
+            if index + 1 >= len(args):
+                return '', False
+            index += 1
+        index += 1
+    if explicit:
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,256}', explicit):
+            return explicit, False
+        return '', False
+    if ambiguous or identity_requested:
+        return '', False
+    return str(uuid.uuid4()), True
+
+
 def supervise(tool, pane, owner, command):
     expected = identity(tool, pane, owner)
     module = provider()
+    binding = None
+    attempt = None
+    transport = None
     baseline = module.snapshot(tool, cwd=expected['project'], argv=command)
     fingerprint = baseline.get('fingerprint', '')
     seen = {fingerprint} if fingerprint else set()
     path, control_path = state_path(pane), state_path(pane, True)
     # Do not persist argv: it may contain an explicit key or inline env config.
+    if tool == 'opencode':
+        session_id, inject_session_id = opencode_session(command)
+        session_flag = '--session'
+    elif tool in ('claude', 'pi'):
+        session_id, inject_session_id = native_session(tool, command, expected['project'])
+        session_flag = '--session-id'
+    else:
+        session_id, inject_session_id, session_flag = '', False, ''
     control = dict(expected, fingerprint=fingerprint, recoverable=baseline.get('recoverable', True), pid=os.getpid(),
                    phase='active', heartbeat=time.time(),
                    disk_fingerprint=module.snapshot(tool, cwd=expected['project']).get('fingerprint'))
+    if session_id and re.fullmatch(r'[A-Za-z0-9_-]{1,256}', session_id):
+        control['session_id'] = session_id
+        control['session_pending'] = bool(inject_session_id)
+    else:
+        session_id = ''
+        inject_session_id = False
     atomic(control_path, control)
     started_at = time.time()
     atomic(path, dict(expected, state='clear', event='started', observed_at=started_at))
     launch_command = module.initial_command(tool, command, expected['project'])
+    if inject_session_id:
+        launch_command = launch_command[:1] + [session_flag, session_id] + launch_command[1:]
+    if tool == 'codex' and os.environ.get('CK_NATIVE_BINDING', '1').lower() not in ('0', 'off', 'false', 'no'):
+        try:
+            session = session_binding()
+            generation = os.environ.get('CK_PROVIDER_GENERATION', '')
+            if session is not None and generation:
+                binding = session.Binding(expected['project'], tool, pane, owner, generation)
+                binding.prepare()
+                attempt = binding.begin()
+                transport = session.CodexTransport(binding, attempt, launch_command,
+                                                   dict(os.environ, **module.launch_environment(tool, cwd=expected['project'], argv=launch_command)))
+                launch_command = transport.start()
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError, RuntimeError):
+            if transport is not None:
+                transport.close()
+            elif binding is not None:
+                binding.release(attempt)
+            binding = None
+            transport = None
+            # Fake/offline CLIs without --remote retain the established provider path.
     child, master = spawn(launch_command, dict(os.environ, **module.launch_environment(tool, cwd=expected['project'], argv=launch_command)))
     original_command = list(command)
     terminal = termios.tcgetattr(0) if os.isatty(0) else None
@@ -326,6 +552,8 @@ def supervise(tool, pane, owner, command):
                 continue
             try:
                 resumed = module.resume_command(tool, event.get('source', ''), original_command, expected['project'])
+                if transport is not None:
+                    transport.rewrite(resumed)  # Validate without replacing the backend yet.
                 launch_env = dict(os.environ, **module.launch_environment(tool, cwd=expected['project'], argv=resumed))
             except (OSError, ValueError, TypeError, sqlite3.Error):
                 if notice != 'unsupported':
@@ -382,6 +610,10 @@ def supervise(tool, pane, owner, command):
             control['phase'] = 'restarting'
             atomic(control_path, control)
             stop(child)
+            if transport is not None:
+                # All user/pane/config guards above must pass before replacing
+                # the native backend. Reuse the exact resume ID with fresh config.
+                resumed = transport.restart(resumed, launch_env)
             os.close(master)
             restarts += 1
             seen.add(updated)
@@ -394,15 +626,27 @@ def supervise(tool, pane, owner, command):
             resize(master)
             recovering = True
     finally:
-        stop(child)
-        os.close(master)
-        if terminal:
-            termios.tcsetattr(0, termios.TCSADRAIN, terminal)
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        for state in (path, control_path):
-            if matches(read_state(state), expected):
-                state.unlink(missing_ok=True)
+        try:
+            try:
+                if transport is not None:
+                    transport.close()
+                elif binding is not None:
+                    binding.release(attempt)
+            finally:
+                stop(child)
+        finally:
+            try:
+                os.close(master)
+            finally:
+                try:
+                    if terminal:
+                        termios.tcsetattr(0, termios.TCSADRAIN, terminal)
+                finally:
+                    for sig, handler in previous.items():
+                        signal.signal(sig, handler)
+                    for state in (path, control_path):
+                        if matches(read_state(state), expected):
+                            state.unlink(missing_ok=True)
 
 
 def main():

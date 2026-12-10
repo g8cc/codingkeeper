@@ -15,8 +15,9 @@
 | `queue.md` | enqueue / 验收事务 / runner / 人工 | 只有 `## ready` 未勾选任务执行；验收和 enqueue 共用 `acceptance.lock`，保留缩进合同 |
 | `gate.sh` | 初始化与项目维护者 / runner | 必须核对真实项目命令和测试发现范围；占位文件不能提供验收证据 |
 | `runner.lock`、`runner.owner`、`loop.pid` | 共享 runner 锁 / runner 与观察端 | 核实 PID 身份、owner token 与锁占用；不要凭陈旧 PID 终止别的进程 |
+| `.review-groups.*/<pgid>.json` | 进程 supervisor 原子登记 / runner 清理与 owner 监测 | 记录 token、进程组及 owner 启动代次；owner 消失时 supervisor 先移除自身精确登记，再终止自有组，父目录仅为空时移除；不扫描删除兄弟登记，登记清理报错仍终止自有 worker |
 | `status.json` | `ck-common.sh` / CLI、桌面、watchdog | 是观察快照，结合心跳、owner 与真实进程核对；不能单独证明任务验收 |
-| `provider-<pane>.json`、`provider-supervisor-<pane>.json` | watcher / TUI supervisor | 原子事件绑定本次启动代际与 pane/owner/项目，只保存身份与配置指纹，不保存密钥或错误原文；旧代际不触发恢复，不能凭这些文件终止任意进程 |
+| `provider-<pane>.json`、`provider-supervisor-<pane>.json` | watcher / TUI supervisor | 原子事件绑定本次启动代际与 pane/owner/项目及精确主 session ID（必要时含来源路径），只保存身份、来源与配置指纹，不保存密钥、提示词、响应或错误原文；旧代际不触发恢复，不能凭这些文件终止任意进程 |
 | `loop.halt` | `ck pause` / `ck resume`、runner、watchdog | 写入、条件复燃与验收共用 `acceptance.lock`；人工暂停优先于自动复燃，先解释原因，再解除并按通道需要重启 |
 | `quota-until` | headless 配额处理 / runner、watchdog | 持久化等待，不因服务重启清空；坏值须排障，不能视作已恢复额度 |
 | `zcode-session-id`、`zcode-session-id.retry` | ZCode 适配器 / 下一轮 | 主 ID 优先，失败保留可续接 ID；归属无法核验时停止，确需重建先同时备份两份 |
@@ -35,12 +36,21 @@
 |---|---|---|
 | `~/.codingkeeper/projects` | 物理路径去重的项目登记，配有 `projects.lock` | 锁内原子更新；迁移后核对旧路径、符号链接与重复项 |
 | `~/.codingkeeper/*log` | watch、daily 与其他运维时间线 | `CODEXC_LOG_DIR` 可覆盖；日志不是验收 receipt |
+| `~/.codingkeeper/zcode-cleanup/*.json` | 明确自有的 probe/review 会话 ID、数据库路径及运行进程代次；不含提示词/响应/凭证 | 同目录临时文件原子替换；`cleanup.lock` 串行删除，失败保留请求供 watchdog 重试；不按标题或年龄推断归属 |
 | ZCode CLI `db.sqlite` | 会话持久化 directory/path 与关联数据 | 迁移与清理前备份，校验真实 schema；改工作目录外层 `cd` 不能修复 resume cwd |
 | ZCode 桌面 `tasks-index.sqlite` | 侧栏任务与 workspace/automation 引用 | 与 CLI 库同步迁移或清理，避免侧栏残留与重新落回旧目录 |
 | dsh 历史、投影与 workspace 成员 | 真实数据位置由 dsh 配置决定 | 清理实体时同步派生缓存与成员关系，回到同一用户界面验收 |
 | launchd 与已安装脚本/桌面二进制 | 运行中的部署版本 | 修改源码不等于部署；按 [发布流程](RELEASE.md) 核对真实路径与版本 |
 
-具体数据库路径、备份与迁移顺序见 [本地迁移](LOCAL-RENAME-2026-11-14.md)，静态保护由 `session-hygiene`、动态归属由 `zcode-session` / `dsh-session` 等套件覆盖。不要把旧审计中的数据库路径或 schema 当作当前机器的唯一事实。
+具体数据库路径、备份与迁移顺序见 [本地迁移](LOCAL-RENAME-2026-11-14.md)，静态接线由 `session-hygiene`、动态清理由 `session-safety`、会话归属由 `zcode-session` / `dsh-session` 等套件覆盖。不要把旧审计中的数据库路径或 schema 当作当前机器的唯一事实。
+
+### ZCode 自动清理边界
+
+自动回收仅接受本次 probe/review CLI 实际返回的明确 root ID。取得 ID 后立即记录 disposable 进程的 PID/启动代次；进程仍运行、active/retry 指针命中或归属无法确认时不删除。所有登记项目的指针均参与保护，不受 watchdog 三件套、临时根过滤或路径空白限制。
+
+共享清理启用外键级联，附加侧栏库后先取得两边写锁再删除；任何锁/schema/路径错误回滚并留待重试，不创建缺失数据库。SQLite WAL 下不声称跨文件断电原子提交，durable 请求用于幂等重试与最终对账。请求完成前不删除请求文件。
+
+旧标题匹配的历史记录和 worker 会话不再自动扫除。若 CLI 在输出可识别 ID 前退出，Keeper 无法证明该行归属，保守保留；需要按排障手册逐项核对，不能恢复宽泛标题 DELETE 来追求“零堆积”。
 
 ## 故障恢复顺序
 
@@ -53,3 +63,13 @@
 ## 测试产物
 
 `tests/isolate.py` 的 `/private/tmp/ck-tests-*` 属于一次测试的私有世界，不是产品状态。成功默认清理，失败或 `--keep-artifacts` 保留。`--report` 可以把结构化报告写到指定位置；日志路径只有在对应产物仍保留时可用。仓库内报告只能写到忽略的 `.codingkeeper/`，避免报告路径误覆盖源码。
+
+### Codex 原生 Unix 入口
+
+Codex provider 热刷新另有一条 attempt 边界：每次自有 backend 启动都有独立 attempt 和 relay socket。替换前先完成 supervisor 的用户视图与配置复核；替换时旧 attempt 先失效，再创建新 attempt。旧 helper 的迟到退出或关闭不能清除、覆盖或使新 attempt 失效；新 helper 启动失败时两代 helper 和自有 socket 都必须回收。外部 endpoint/daemon 只可观察和转发，不能由该恢复路径重启或删除。
+
+原生 relay 只连接该次启动明确选择的绝对 Unix 入口。入口可为指向 socket 的符号链接：先严格解析并固定目标，再核对 socket 类型；普通文件、断链与无效入口失败。退出只清理 Keeper 自己的 relay 和自有服务进程，不删除外部入口、链接或实际 socket。此边界由 `session-binding` 的真实监听/转发及清理回归覆盖。
+
+远程恢复原 thread 时，relay 不重放仅用于创建 thread 的显式 sandbox/approval 参数；权限由原 thread 保持。原 ID、model/provider/目录选项继续传递，选项值与 `--` 后提示按原文保留；新建 thread 的显式权限参数仍传递给 Codex。
+
+TUI supervisor 的退出回收不使用无限阻塞的 `waitpid`。TERM/KILL 后最多等待 3 秒，超时返回失败；relay/child 清理失败也不能跳过 PTY 关闭、终端/信号恢复和本代 provider 状态回收。只删除身份仍匹配的 event/control，不能清除其他代际状态。
