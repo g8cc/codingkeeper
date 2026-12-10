@@ -15,11 +15,11 @@
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
 | G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 源码与隔离回归 19/19；2026-12-08 在隔离 HOME 真实调用清理 helper，验证活动指针/活进程保护、明确 ID 删除、CLI 外键级联和 tasks-index 同步。真实用户界面、dsh 投影/成员关系未验收，整体仍部分完成 |
-| G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；默认 Pi hub 仍超时。|
-| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；dsh/ZCode 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成，六工具整体不宣称闭环。|
+| G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
+| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；dsh/ZCode 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 已完成本地版本化制品与隔离 HOME 安装/升级/回滚；真实正式 HOME、桌面/launchd 与签名/公开发布不是本地制品验收，分别保留边界 |
 | G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 部分完成；2026-12-09 精确定位 layer 25/window 7580，截图与 AX 可读；25 个登记项目的只读重算与实际面板一致（Codex 运行 1/待处理 2，ZCode 待处理 15）。后台点击未观察到展开，未前台激活；展开/收起、等待状态与退出刷新仍待验收 |
-| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；默认 Pi hub 仍未通过。|
+| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；2026-12-11 隔离 KeyDrop 一次性探针也在 55 秒超时、未取得会话 ID；默认 Pi hub 仍未通过。|
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 部分完成；修复后 `/private/tmp/ck-g07-isolated-anuxol9g/report.json` 全过：135 秒活动心跳、暂停、SIGKILL 清理/恢复、180 秒 idle 与最终无进程/登记残留。使用真实 runner 和本地确定性 worker/reviewer；真实模型长时运行仍未验收 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
@@ -27,11 +27,11 @@
 
 ## 当前执行顺序
 
-1. 复核总清单和原生会话接口；G02 的源码绑定已扩展到四工具，继续以真实 CLI/用户视图验收和遗留失败分支为优先。
-2. 完成 G03 的统一计量与预算合同，再贯穿 TUI/headless/review/repair。
-3. 完成 G04 制品、安装、升级与回滚；用该安装验证 G05。
-4. 在自有临时项目完成 G06、G07、G08，记录版本、会话、资源、调用与边界。
-5. 核销 G09，汇总 G01–G08，完成 G10；任何未验证项继续推进，不提前标记总目标完成。
+1. G01：取得一个明确 disposable 的 dsh session ID，并在 dsh 写入者已退出/可证明静止时，以当前真实存储和同一侧栏用户视图验证删除；在复现具体缺陷前不恢复已撤回的清理 helper 草案。
+2. G05：在桌面可安全前台操作或提供可寻址菜单栏状态的环境，完成正式 App 展开/收起、等待/暂停计数及 runner 退出刷新验收。
+3. G02/G03/G06：仅在受控真实调用能拿到原生 assistant 完成/session/usage 回执时继续 Claude；默认 Pi hub 也须有效可用，避免重复无产出的长超时。
+4. G07：用已验证且有调用上限的真实 provider 执行生产 runner 长时任务并采集资源曲线；离线确定性 worker soak 继续作为独立通过证据。
+5. G04/G10：确认正式签名身份、发布目标与公开范围后再做签名/发布；源码冻结后跑 full 并复核实装。保留所有外部/人工验收边界。
 
 ## 进度与剩余事实
 
@@ -374,3 +374,12 @@
 - ZCode 条目 `f535a5a4-cd02-4262-a026-6e26272788f9` 的真实自动恢复已通过：loopback 401 后自然进入 `waiting_provider`，配置变更后沿原 session `sess_6c5602d4-fc3f-4435-b416-b135e88dba63` 自动恢复，真实 assistant marker、单一 native session、cwd 归属和清理均通过。证据：`/private/tmp/ck-keydrop-zcode-recovery-20261210-24n13of6/report.json`。
 - Claude 条目的隔离实验能启动 Claude Code TUI，并在私有 loopback 401 后进入 `waiting_provider`，但恢复未取得可核对的 assistant 完成回执。两份恢复报告记录 `not_closed` 且 `native_errors_after_restore` 为空，不能据此认定恢复请求返回 503；另一份独立 TUI 终端记录同时出现模型未识别提示及 `503 all hosts are at capacity`，但该证据不能归因到自动恢复请求，也不能证明候选模型可用。实验均在隔离清理、凭据删除和用户配置哈希核对后结束，不能把 401 等待阶段误报为完整 Claude recovery。证据：`/private/tmp/ck-claude-keydrop-recovery-20261210-erlysl7p/report.json`、`/private/tmp/ck-claude-keydrop-recovery-20261210-60h24k95/report.json`、`/private/tmp/ck-real-claude-keydrop-tui-20261210-zr27xbcd/terminal.raw`。
 - 当前真正阻塞总目标的不是离线源码门禁：G01 仍缺 dsh 投影/成员关系及同一用户视图删除验收；G05 仍缺前台展开/收起、等待/暂停显示和退出刷新验收；G07 仍缺真实模型长时资源曲线；G04 仍缺正式签名/公开发布决策。G02/G03/G06 的 Claude 与默认 Pi hub 也保留外部 provider 可用性边界。没有前台激活授权、明确 disposable dsh ID、签名发布范围或稳定有效 Claude/Pi provider 时，不能安全伪造这些出口。
+
+
+### 2026-12-11：证据更正提交与剩余出口复核
+
+- 独立文档复审发现，Claude 恢复报告只证明 `not_closed`、没有 assistant 完成，不能将另一份 TUI 记录中的模型未识别/503 归因到自动恢复请求。已修正计划与变更记录；docs 审计 5/5 通过，提交 `dd74d2c`（`docs: clarify provider recovery evidence`）。提交前 pre-commit 完整门禁通过；唯一安装态覆盖边界为隔离 HOME `watchdog-deploy` 的 2 个 SKIP，`keys` 仍是库存 report。未 push。
+- 经用户授权使用 KeyDrop 后，2026-12-11 对一个隔离 Claude 候选执行一次性真实请求探针：55 秒超时，exit 143，无原生事件、assistant marker 或 session ID；不能作为 provider 成功或恢复闭环证据。隔离配置清除、用户配置哈希未变、临时目录清理均通过。脱敏结果：`/private/tmp/ck-claude-keydrop-probe-20261211.json`。未继续重试。
+- G05 只读复核：已安装菜单栏进程仍在运行，但后台 launch 返回 `window_ready=false`、无窗口；`list_windows` 仍为空，桌面捕获失败。没有前台激活、点击或打断其他桌面任务，因此用户视图没有新通过证据。
+- G01 未添加 dsh 删除产品能力：现有审查过的未发布草案已明确撤回，原因是没有复现既有错误路径，且跨多个 dsh JSON store 与投影目录存在 live-writer 并发一致性风险。已知隔离 dsh headless 回合只留下 session projection record，并没有 `workspace.json`/实际 workspace 成员关系可用于验证全链删除；未指定任何真实 disposable ID，也未改用户存储。需要有可删除目标与 dsh 写入静止条件后，才可从同一 UI 做端到端验收。
+- 今日新增无产品源码改动。G02/G03/G06 的 Claude 与默认 Pi provider 回合仍未通过；G04 的正式签名/公开发布需明确发布目标与签名身份；G07 真实模型长时资源曲线未取证。G01、G05、G07、G04 仍是总目标未闭环的主要出口；full 全绿不能替代这些实机/外部条件。
