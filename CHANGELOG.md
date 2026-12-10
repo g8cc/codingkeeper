@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-10 KeyDrop 真实 provider 验收边界
+
+- Codex 真实 production loop 的 worker/repair native usage 与自动账本逐项一致；ZCode、Pi（私有 OpenCode-compatible provider）和 dsh 的 provider recovery 均取得原 session ID 连续的真实证据。
+- Claude 真实 401→等待阶段已观察到，但恢复未取得 assistant 完成回执；独立 TUI 证据显示模型未识别及 503，不能确认该 503 来自自动恢复请求。协议启动或 native HTTP 200 不代表 Claude 工具闭环。
+- G01 dsh 投影/成员关系、G05 前台桌面交互、G07 真实模型长时资源曲线及 G04 正式签名/公开发布仍属于独立未验收边界。
+
 ## 2026-12-10 Codex/Pi 首轮延迟创建日志（未发布）
 
 - Pi 恢复事件兼容当前原生日志目录与旧布局，仍核对精确会话和项目、拒绝目录越界；无 native relay 的旧 Codex 保持原有投递与用量路径。

@@ -15,15 +15,15 @@
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
 | G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 源码与隔离回归 19/19；2026-12-08 在隔离 HOME 真实调用清理 helper，验证活动指针/活进程保护、明确 ID 删除、CLI 外键级联和 tasks-index 同步。真实用户界面、dsh 投影/成员关系未验收，整体仍部分完成 |
-| G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；真实 Codex 与 OpenCode 同 cwd 双窗、新建响应和各自原 ID 历史恢复已通过；Pi 使用已验证 OpenCode-compatible endpoint 的同 cwd 双窗、原 ID 恢复通过；默认 Pi hub endpoint 仍超时，Claude 完整真实回合仍未验收。Pi 超时后退出回收暴露的无限 waitpid 已修复并通过最新 full |
-| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；两轮真实 Codex review 的 token 与账本逐项一致，费用缺回执保持 unknown；OpenCode 真实 production loop 的 worker/repair native usage 与自动账本逐项一致，人工 halt 保留且未 review/accept；实际 8 次调用的预算拒绝已验证。2026-12-10 Pi 自动新会话的真实 worker/repair 128/134、197/610 token 与同叶账本一致（私有 OpenCode-compatible 配置）；Codex 当前默认端点拒绝连接，修复后的真实两轮用量及其他工具仍保留缺口 |
+| G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；默认 Pi hub 仍超时。|
+| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；dsh/ZCode 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成，六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 已完成本地版本化制品与隔离 HOME 安装/升级/回滚；真实正式 HOME、桌面/launchd 与签名/公开发布不是本地制品验收，分别保留边界 |
 | G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 部分完成；2026-12-09 精确定位 layer 25/window 7580，截图与 AX 可读；25 个登记项目的只读重算与实际面板一致（Codex 运行 1/待处理 2，ZCode 待处理 15）。后台点击未观察到展开，未前台激活；展开/收起、等待状态与退出刷新仍待验收 |
-| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成；真实 Codex、OpenCode 均已验证 HTTP401→waiting_provider→新有效配置→同一 ID 实际成功回合，私有凭证删除、用户配置未变、结束无残留。2026-12-10 dsh 故障→waiting_provider→恢复有效配置→原 ID 实际成功，两次真实调用与清理均核对通过；Pi 在私有 OpenCode-compatible 配置下同样完成 401→等待→自动恢复→原 ID 成功回合；Claude/ZCode 及默认 Pi hub 尚未完整验收 |
+| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；默认 Pi hub 仍未通过。|
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 部分完成；修复后 `/private/tmp/ck-g07-isolated-anuxol9g/report.json` 全过：135 秒活动心跳、暂停、SIGKILL 清理/恢复、180 秒 idle 与最终无进程/登记残留。使用真实 runner 和本地确定性 worker/reviewer；真实模型长时运行仍未验收 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 历史 bounded-stop 及首轮 readiness 各有 64/64 full；本轮最终门禁使用既有 pre-commit full，终态将保存在 `/private/tmp/ck-first-native-usage-verified-commit-20261210.log` 与 `/private/tmp/ck-first-native-usage-verified-precommit-20261210.json`（以完整检查和实际提交退出码为准），旧报告不代替当前改动验收；最新 full `/private/tmp/ck-closure-full-20261209-codex-first-usage-readiness.json` 唯一 SKIP 为隔离 HOME watchdog-deploy 两项安装态检查。真实 HOME 直接运行 `watchdog-deploy` 32/32 无 SKIP；26 runtime helpers 与三项 LaunchAgent 已有只读匹配/loaded 证据。`~/.codex/bin/codexc`/`codexc-loop` 指向当前源码；未重载 launchd/服务。签名发布和其他真实工具/UI 边界未完成 |
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 当前源码已提交并通过 64/64 full（唯一保留为隔离 HOME watchdog-deploy 的 2 个安装态 SKIP），真实 HOME watchdog-deploy 32/32、26 runtime helpers 和 3 个 LaunchAgent 参数匹配；未重载 launchd/已有 runner。后续文档变更仍需重新跑 docs 套件和提交门禁。|
 
 ## 当前执行顺序
 
@@ -365,3 +365,12 @@
 - 最终产品代码的真实 Pi 验收 `/private/tmp/ck-real-pi-provider-recovery-20261210-yb0br18a/report.json` 为 pass：真实 TUI 收到一次私有 loopback 401，watcher 自然发布 waiting_provider，原子更新私有有效配置后 supervisor 自动沿原 ID `ffcce27f-1a94-4b92-9fde-add2136546cb` 恢复，真实 assistant 返回私有 marker 且原生 stopReason 为 stop。无手工事件、无手动 resume，只有一个原生会话，配置指纹改变；自有进程、supervisor 状态、私有凭证均清理，用户配置哈希不变。此项补齐 G06 的 Pi 私有 OpenCode-compatible 配置路径，不代表默认 Pi hub、外部账单或其余工具验收。
 - 冻结后的提交继续由原有 `.githooks/pre-commit` 执行 full，不绕过钩子。新证据路径 `/private/tmp/ck-first-native-usage-verified-commit-20261210.log`、`/private/tmp/ck-first-native-usage-verified-precommit-20261210.json`、`/private/tmp/ck-first-native-usage-verified-acceptance-20261210.json`；只有检查齐全、提交成功、测试源码与提交树一致才完成本轮门禁。此前两个已取消的同类路径保持历史记录。
 - full 成功后按既有授权备份并原子同步五个漂移的 Python helper，再核对全部 26 个后台 helper、三个 plist/loaded 参数并执行真实 HOME 的 watchdog-deploy 审计；结果写入上述旁置验收记录。CLI 五个入口为源码软链；不重载 launchd、不重启现有 runner，磁盘同步也不声称长驻进程已重载。G01/G02/G03/G05/G06/G07 的其余真实工具和用户视图缺口继续保留。
+
+
+### 2026-12-10：KeyDrop 真实 provider 收敛与 Claude 外部阻塞
+
+- 本轮仅在隔离 HOME、临时项目和临时 tmux socket 中使用 KeyDrop 条目；没有写入用户生产配置、队列、halt 或真实会话。保留证据只记录条目 ID、模型、脱敏结果和清理状态，不记录凭据。
+- Codex 条目 `3bde4fc7-7de8-4a88-bac5-4ac9780232b5` 的真实 production loop 已通过：worker/repair 两次实际请求分别为 10774/8、10848/20 input/output tokens，自动 usage ledger 逐项匹配，同一 leaf `f0fa4df60d774116b037186571c95f2d`，DONE/BLOCKED marker、pending reservation、runner lock 和自有进程清理均通过。证据：`/private/tmp/ck-keydrop-codex-production-loop-20261210-9i63byqm/report.json`。
+- ZCode 条目 `f535a5a4-cd02-4262-a026-6e26272788f9` 的真实自动恢复已通过：loopback 401 后自然进入 `waiting_provider`，配置变更后沿原 session `sess_6c5602d4-fc3f-4435-b416-b135e88dba63` 自动恢复，真实 assistant marker、单一 native session、cwd 归属和清理均通过。证据：`/private/tmp/ck-keydrop-zcode-recovery-20261210-24n13of6/report.json`。
+- Claude 条目的隔离实验能启动 Claude Code TUI，并在私有 loopback 401 后进入 `waiting_provider`，但恢复未取得可核对的 assistant 完成回执。两份恢复报告记录 `not_closed` 且 `native_errors_after_restore` 为空，不能据此认定恢复请求返回 503；另一份独立 TUI 终端记录同时出现模型未识别提示及 `503 all hosts are at capacity`，但该证据不能归因到自动恢复请求，也不能证明候选模型可用。实验均在隔离清理、凭据删除和用户配置哈希核对后结束，不能把 401 等待阶段误报为完整 Claude recovery。证据：`/private/tmp/ck-claude-keydrop-recovery-20261210-erlysl7p/report.json`、`/private/tmp/ck-claude-keydrop-recovery-20261210-60h24k95/report.json`、`/private/tmp/ck-real-claude-keydrop-tui-20261210-zr27xbcd/terminal.raw`。
+- 当前真正阻塞总目标的不是离线源码门禁：G01 仍缺 dsh 投影/成员关系及同一用户视图删除验收；G05 仍缺前台展开/收起、等待/暂停显示和退出刷新验收；G07 仍缺真实模型长时资源曲线；G04 仍缺正式签名/公开发布决策。G02/G03/G06 的 Claude 与默认 Pi hub 也保留外部 provider 可用性边界。没有前台激活授权、明确 disposable dsh ID、签名发布范围或稳定有效 Claude/Pi provider 时，不能安全伪造这些出口。
