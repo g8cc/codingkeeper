@@ -27,7 +27,7 @@
 
 `ck-usage.py` 将受管 headless worker/review/repair 与受支持 TUI 回合记入项目
 `.codingkeeper/usage.jsonl`，保留工具、阶段、叶子、请求数、token 和费用状态；敏感 prompt、命令行与凭证不写入账本。
-Codex、Claude、Pi、OpenCode TUI 从各自原生会话记录抽取本轮增量；ZCode/dsh 等没有结构化 usage 回执时按 unknown 记录，不将未知记作零。受管 Codex loop 在投递首个任务前等待当前 pane 的精确 thread/session-file binding（默认最多 30 秒，可用 `CODEXC_NATIVE_READY_TIMEOUT` 调整，范围 0–300 秒）；超时不预留请求、不发送任务。未受管 legacy pane 与显式 `CODEXC_LOOP_ROLLOUT` 调试入口维持原行为。
+Codex、Claude、Pi、OpenCode TUI 从各自原生会话记录抽取本轮增量；ZCode/dsh 等没有结构化 usage 回执时按 unknown 记录，不将未知记作零。受管 Codex loop 在投递首个任务前等待当前 pane 的精确原生 thread binding（默认最多 30 秒，可用 `CODEXC_NATIVE_READY_TIMEOUT` 调整，范围 0–300 秒）；超时不预留请求、不发送任务。原生 `thread/start` 可能在首条消息后才创建日志：仅该新会话可先为已绑定路径预留一次首轮请求，日志出现后再核对主会话 ID、项目和用量；同一路径不可重复使用初始零基线。恢复会话仍须先校验已有日志。 Pi 自动新建会话采用 Keeper 分配的精确 ID，在首次日志出现后核对 ID、项目和原生回执；缺少日志的显式/恢复 ID 不推断为新会话，仍保留 unknown。未受管 legacy pane 与显式 `CODEXC_LOOP_ROLLOUT` 调试入口维持原行为。
 
 查看项目汇总：
 

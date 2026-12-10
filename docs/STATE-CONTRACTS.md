@@ -64,6 +64,14 @@
 
 `tests/isolate.py` 的 `/private/tmp/ck-tests-*` 属于一次测试的私有世界，不是产品状态。成功默认清理，失败或 `--keep-artifacts` 保留。`--report` 可以把结构化报告写到指定位置；日志路径只有在对应产物仍保留时可用。仓库内报告只能写到忽略的 `.codingkeeper/`，避免报告路径误覆盖源码。
 
+### Codex/Pi 首轮日志创建与记账
+
+原生 `thread/start` 响应可在日志文件创建前确认主会话 ID、项目及精确路径；绑定持久化仅保存 `new_thread` 布尔来源，不记录 RPC 原文。默认 `select`、watcher 和完成事件读取仍要求日志元数据吻合；仅投递入口 `select-feed` 可在当前存活 owner/supervisor/observer 与 generation 均匹配时使用尚未创建的新会话路径。`thread/resume`、`thread/fork`、过期代次和越界/符号链接路径不能使用该例外。
+
+Pi 恢复事件同时接受原生 `--<encoded-cwd>--` 与历史项目目录布局，仍要求精确 ID/cwd 且解析后位于会话根内；不将相邻项目或指向根外的链接纳入。Pi 的首次日志路径由原生 CLI 创建，预留只采用当前存活 supervisor 明确自动分配的 `session_pending` ID 和原生项目目录；完成后从实际日志核对该 ID/项目。显式/恢复 ID 没有新建凭据时保持 unknown，不将其已有历史从零累计。
+
+`usage.jsonl` 与未结算预留在同一项目用量锁内共同防止初始零基线被重复使用；发送失败或 owner 崩溃后仍保留这次记账，不假定请求未发出。日志创建后从同一文件描述符校验精确 ID、项目和主会话元数据，再抽取用量；没有回执则记录 unknown。预算拒绝发生在预留前，不消耗该会话的首次投递资格。
+
 ### Codex 原生 Unix 入口
 
 Codex provider 热刷新另有一条 attempt 边界：每次自有 backend 启动都有独立 attempt 和 relay socket。替换前先完成 supervisor 的用户视图与配置复核；替换时旧 attempt 先失效，再创建新 attempt。旧 helper 的迟到退出或关闭不能清除、覆盖或使新 attempt 失效；新 helper 启动失败时两代 helper 和自有 socket 都必须回收。外部 endpoint/daemon 只可观察和转发，不能由该恢复路径重启或删除。
@@ -72,4 +80,4 @@ Codex provider 热刷新另有一条 attempt 边界：每次自有 backend 启�
 
 远程恢复原 thread 时，relay 不重放仅用于创建 thread 的显式 sandbox/approval 参数；权限由原 thread 保持。原 ID、model/provider/目录选项继续传递，选项值与 `--` 后提示按原文保留；新建 thread 的显式权限参数仍传递给 Codex。
 
-TUI supervisor 的退出回收不使用无限阻塞的 `waitpid`。TERM/KILL 后最多等待 3 秒，超时返回失败；relay/child 清理失败也不能跳过 PTY 关闭、终端/信号恢复和本代 provider 状态回收。只删除身份仍匹配的 event/control，不能清除其他代际状态。
+TUI supervisor 的退出回收不使用无限阻塞的 `waitpid`。TERM 的 0.15 秒宽限和 KILL 后最多 3 秒的有界回收期间继续读取自有 PTY，避免原生 CLI 的退出输出写满终端而阻塞退出；保留最终进程组 KILL，超时返回失败；relay/child 清理失败也不能跳过 PTY 关闭、终端/信号恢复和本代 provider 状态回收。只删除身份仍匹配的 event/control，不能清除其他代际状态。

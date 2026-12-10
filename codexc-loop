@@ -298,14 +298,15 @@ find_rollout_claude() {
 }
 
 find_rollout() {  # $1=pane -> prints path or nothing
-    local pane="$1" proj managed_owner managed_project managed_state
+    local pane="$1" proj managed_owner managed_project managed_state selection="select"
+    [ "${2:-}" != feed ] || selection="select-feed"
     if [ "${CODEXC_TOOL:-}" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && [ -n "${CK_PROVIDER_GENERATION:-}" ]; then
         managed_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null || true)"
         managed_project="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null || true)"
         [ -n "$managed_owner" ] && [ -n "$managed_project" ] || return 0
         managed_state="$managed_project/.codingkeeper/session-${pane#%}.json"
         if [ -e "$managed_state" ]; then
-            python3 "$CK_SESSION_BINDING_SCRIPT" select codex "$pane" "$managed_owner" "$CK_PROVIDER_GENERATION" "$managed_project" 2>/dev/null || true
+            python3 "$CK_SESSION_BINDING_SCRIPT" "$selection" codex "$pane" "$managed_owner" "$CK_PROVIDER_GENERATION" "$managed_project" 2>/dev/null || true
             return 0
         fi
     fi
@@ -535,15 +536,23 @@ tui_usage_finish() {  # $1 status $2 exit code; only the reservation this driver
 tui_usage_begin() {  # $1 prompt $2 worker|repair; reserve before either keyboard write
     [ "${CODEXC_USAGE_ENABLE:-1}" != 0 ] || return 0
     [ "$CODEXC_LOOP_DRY" != 1 ] || return 0
-    local prompt_file leaf
+    local prompt_file leaf native_owner
+    local -a native_binding_args
+    native_binding_args=()
     tui_usage_finish interrupted 125 || return 1
     CK_TUI_USAGE_PANE="$pane"
     leaf="${CODEXC_LEAF_EVIDENCE_DIR:-}"
     leaf="${leaf##*/}"
     leaf="${leaf:-unbound}"
+    if [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -z "${CODEXC_LOOP_ROLLOUT:-}" ]; then
+        if { [ "$CODEXC_TOOL" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && [ -e "$PWD/.codingkeeper/session-${pane#%}.json" ]; } || [ "$CODEXC_TOOL" = pi ]; then
+            native_owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null)" || return 1
+            native_binding_args=(--native-binding "$pane" "$native_owner" "$CK_PROVIDER_GENERATION")
+        fi
+    fi
     prompt_file="$(mktemp "$PWD/.codingkeeper/.loop-usage.XXXXXX")" || return 1
     if ! printf '%s' "$1" > "$prompt_file"; then rm -f "$prompt_file"; return 1; fi
-    CK_TUI_USAGE_ATTEMPT="$(python3 "$CK_COMMON_DIR/ck-usage.py" begin --project "$PWD"         --phase "$2" --tool "$CODEXC_TOOL" --leaf-id "$leaf" --task-file "$prompt_file"         --native-source "$rollout" --native-cursor "$feed_size"         --native-database "$OPENCODE_DIR/opencode.db" --owner-pid "$$")"
+    CK_TUI_USAGE_ATTEMPT="$(python3 "$CK_COMMON_DIR/ck-usage.py" begin --project "$PWD"         --phase "$2" --tool "$CODEXC_TOOL" --leaf-id "$leaf" --task-file "$prompt_file"         --native-source "$rollout" --native-cursor "$feed_size"         --native-database "$OPENCODE_DIR/opencode.db" --owner-pid "$$" ${native_binding_args[@]+"${native_binding_args[@]}"})"
     local result=$?
     rm -f "$prompt_file"
     if [ "$result" != 0 ]; then
@@ -564,11 +573,12 @@ tui_loop_cleanup() {
 feed_turn() {
     ck_run_check || return 125
     require_gate_check || return 1
-    rollout="$(find_rollout "$pane")"
+    rollout="$(find_rollout "$pane" feed)"
     # codexc starts the loop before the TUI process. For a managed Codex pane,
-    # wait for the relay's exact thread/file binding before reserving usage or
-    # sending the first queued prompt; otherwise that first turn is irrevocably
-    # recorded with an empty native source. Explicit test/debug rollout paths
+    # wait for the relay's exact thread binding before reserving usage or
+    # sending the first queued prompt. A new thread may not create its log
+    # until that prompt; usage admission validates and reserves that path once.
+    # Explicit test/debug rollout paths
     # and unmanaged legacy panes retain their existing behavior.
     if [ "$CODEXC_TOOL" = codex ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] && \
        [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -z "${CODEXC_LOOP_ROLLOUT:-}" ]; then
@@ -576,9 +586,9 @@ feed_turn() {
         while [ -z "$rollout" ] && [ "$native_ready_wait" -lt "$CODEXC_NATIVE_READY_TIMEOUT" ]; do
             sleep 1
             native_ready_wait=$((native_ready_wait + 1))
-            rollout="$(find_rollout "$pane")"
+            rollout="$(find_rollout "$pane" feed)"
         done
-        if [ -z "$rollout" ] || [ ! -f "$rollout" ]; then
+        if [ -z "$rollout" ]; then
             log "exact Codex pane/session binding unavailable; no request sent"
             return 1
         fi

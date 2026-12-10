@@ -188,7 +188,20 @@ def spawn(command, env):
     return child, master
 
 
-def stop(child):
+def stop(child, master=None):
+    # A native TUI can block in kernel exit while its final terminal writes
+    # fill the PTY. Keep reading our own master during bounded termination;
+    # the main event loop is paused here and cannot drain it for us.
+    def drain(timeout=0):
+        if master is None:
+            return False
+        try:
+            if select.select([master], [], [], timeout)[0]:
+                return bool(os.read(master, 65536))
+        except (OSError, ValueError):
+            pass  # A closed/hung-up PTY must not prevent child cleanup.
+        return False
+
     # pty.fork created this session/group. Never signal a PID from state files.
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -204,7 +217,12 @@ def stop(child):
                 raise
             break
         if sig == signal.SIGTERM:
-            time.sleep(.15)
+            # Preserve the existing grace period and final group KILL so
+            # descendants cannot survive a leader that exits first.
+            grace = time.monotonic() + .15
+            while time.monotonic() < grace:
+                if not drain(.025):
+                    time.sleep(.025)
             try:
                 os.waitpid(child, os.WNOHANG)
             except ChildProcessError:
@@ -214,6 +232,7 @@ def stop(child):
     # while reporting that this exact owned child could not yet be reaped.
     deadline = time.monotonic() + 3
     while True:
+        drain()
         try:
             if os.waitpid(child, os.WNOHANG)[0]:
                 return
@@ -285,13 +304,19 @@ def _native_session_file_id(tool, source, cwd):
         project = os.path.realpath(cwd)
         if tool == 'claude':
             root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects'
-            form = project.replace('/', '-').replace('.', '-')
+            forms = (project.replace('/', '-').replace('.', '-'),)
         elif tool == 'pi':
             root = Path(os.environ.get('PI_DIR') or os.environ.get('PI_CODING_AGENT_DIR') or Path.home() / '.pi/agent') / 'sessions'
-            form = '-' + project.replace('/', '-') + '-'
+            # Current Pi wraps its encoded cwd in double dashes; retain the
+            # older single-trailing-dash layout without accepting siblings.
+            forms = ('--' + project.lstrip('/').replace('/', '-').replace(':', '-') + '--',
+                     '-' + project.replace('/', '-') + '-')
         else:
             return ''
-        if not path.is_absolute() or path.parent.resolve() != (root / form).resolve():
+        root = root.resolve()
+        directory = path.parent.resolve()
+        if (not path.is_absolute() or not directory.is_relative_to(root) or
+                not any(directory == (root / form).resolve() for form in forms)):
             return ''
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
@@ -609,7 +634,7 @@ def supervise(tool, pane, owner, command):
             emit('检测到 provider 配置已更新，正在恢复原会话…')
             control['phase'] = 'restarting'
             atomic(control_path, control)
-            stop(child)
+            stop(child, master)
             if transport is not None:
                 # All user/pane/config guards above must pass before replacing
                 # the native backend. Reuse the exact resume ID with fresh config.
@@ -633,7 +658,7 @@ def supervise(tool, pane, owner, command):
                 elif binding is not None:
                     binding.release(attempt)
             finally:
-                stop(child)
+                stop(child, master)
         finally:
             try:
                 os.close(master)

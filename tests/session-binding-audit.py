@@ -49,13 +49,13 @@ class SessionBindingAudit(unittest.TestCase):
             'id': sid, 'cwd': str(project or self.project), 'source': source}}) + '\n')
         return path
 
-    def bind(self, binding=None, sid=A, path=None):
+    def bind(self, binding=None, sid=A, path=None, *, new_thread=False):
         binding = binding or self.binding
         attempt = binding.begin()
         self.assertTrue(binding.claim(attempt))
         self.assertTrue(binding.publish(attempt, dict(state='bound', thread_id=sid,
                                                     source=str(path or self.transcript(sid)),
-                                                    project=str(self.project))))
+                                                    project=str(self.project), new_thread=new_thread)))
         return attempt
 
     def test_managed_claude_and_pi_rollouts_require_exact_live_pane_generation(self):
@@ -117,6 +117,28 @@ class SessionBindingAudit(unittest.TestCase):
         self.assertEqual(self.binding.source(), '')
         self.transcript()
         self.assertEqual(self.binding.source(), str(path))
+
+    def test_only_new_thread_feed_can_precede_transcript_materialization(self):
+        path = self.sessions / ('rollout-' + A + '.jsonl')
+        self.bind(path=path, new_thread=True)
+        self.assertEqual(self.binding.source(), '')
+        self.assertEqual(self.binding.source(for_feed=True), str(path))
+        self.transcript()
+        self.assertEqual(self.binding.source(), str(path))
+        self.assertEqual(self.binding.source(for_feed=True), str(path))
+
+    def test_pending_feed_does_not_adopt_missing_resume_or_escape_or_symlink(self):
+        path = self.sessions / ('rollout-' + A + '.jsonl')
+        self.bind(path=path)
+        self.assertEqual(self.binding.source(for_feed=True), '')
+        outside = self.root / ('rollout-' + A + '.jsonl')
+        for candidate in (outside, self.sessions / 'wrong-id.jsonl'):
+            with self.subTest(candidate=str(candidate)):
+                self.bind(path=candidate, new_thread=True)
+                self.assertEqual(self.binding.source(for_feed=True), '')
+        path.symlink_to(outside)
+        self.bind(path=path, new_thread=True)
+        self.assertEqual(self.binding.source(for_feed=True), '')
 
     def test_changed_attempt_rejects_late_publish_and_cleanup(self):
         old = self.bind()

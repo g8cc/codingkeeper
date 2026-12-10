@@ -16,14 +16,14 @@
 | --- | --- | --- |
 | G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 源码与隔离回归 19/19；2026-12-08 在隔离 HOME 真实调用清理 helper，验证活动指针/活进程保护、明确 ID 删除、CLI 外键级联和 tasks-index 同步。真实用户界面、dsh 投影/成员关系未验收，整体仍部分完成 |
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；真实 Codex 与 OpenCode 同 cwd 双窗、新建响应和各自原 ID 历史恢复已通过；Pi 使用已验证 OpenCode-compatible endpoint 的同 cwd 双窗、原 ID 恢复通过；默认 Pi hub endpoint 仍超时，Claude 完整真实回合仍未验收。Pi 超时后退出回收暴露的无限 waitpid 已修复并通过最新 full |
-| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；两轮真实 Codex review 的 token 与账本逐项一致，费用缺回执保持 unknown；OpenCode 真实 production loop 的 worker/repair native usage 与自动账本逐项一致，人工 halt 保留且未 review/accept；实际 8 次调用的预算拒绝已验证。其他工具及 TUI usage 路径仍待真实验收 |
+| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；两轮真实 Codex review 的 token 与账本逐项一致，费用缺回执保持 unknown；OpenCode 真实 production loop 的 worker/repair native usage 与自动账本逐项一致，人工 halt 保留且未 review/accept；实际 8 次调用的预算拒绝已验证。2026-12-10 Pi 自动新会话的真实 worker/repair 128/134、197/610 token 与同叶账本一致（私有 OpenCode-compatible 配置）；Codex 当前默认端点拒绝连接，修复后的真实两轮用量及其他工具仍保留缺口 |
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 已完成本地版本化制品与隔离 HOME 安装/升级/回滚；真实正式 HOME、桌面/launchd 与签名/公开发布不是本地制品验收，分别保留边界 |
 | G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 部分完成；2026-12-09 精确定位 layer 25/window 7580，截图与 AX 可读；25 个登记项目的只读重算与实际面板一致（Codex 运行 1/待处理 2，ZCode 待处理 15）。后台点击未观察到展开，未前台激活；展开/收起、等待状态与退出刷新仍待验收 |
-| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成；真实 Codex、OpenCode 均已验证 HTTP401→waiting_provider→新有效配置→同一 ID 实际成功回合，私有凭证删除、用户配置未变、结束无残留。Claude/Pi/ZCode/dsh 尚未完整验收 |
+| G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成；真实 Codex、OpenCode 均已验证 HTTP401→waiting_provider→新有效配置→同一 ID 实际成功回合，私有凭证删除、用户配置未变、结束无残留。2026-12-10 dsh 故障→waiting_provider→恢复有效配置→原 ID 实际成功，两次真实调用与清理均核对通过；Pi 在私有 OpenCode-compatible 配置下同样完成 401→等待→自动恢复→原 ID 成功回合；Claude/ZCode 及默认 Pi hub 尚未完整验收 |
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 部分完成；修复后 `/private/tmp/ck-g07-isolated-anuxol9g/report.json` 全过：135 秒活动心跳、暂停、SIGKILL 清理/恢复、180 秒 idle 与最终无进程/登记残留。使用真实 runner 和本地确定性 worker/reviewer；真实模型长时运行仍未验收 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | bounded-stop 后及 Codex 首回合 usage 修复后各有 64/64 full、exit 0、cleanup 完整；最新 full `/private/tmp/ck-closure-full-20261209-codex-first-usage-readiness.json` 唯一 SKIP 为隔离 HOME watchdog-deploy 两项安装态检查。真实 HOME 直接运行 `watchdog-deploy` 32/32 无 SKIP；26 runtime helpers 与三项 LaunchAgent 已有只读匹配/loaded 证据。`~/.codex/bin/codexc`/`codexc-loop` 指向当前源码；未重载 launchd/服务。签名发布和其他真实工具/UI 边界未完成 |
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 历史 bounded-stop 及首轮 readiness 各有 64/64 full；本轮最终门禁使用既有 pre-commit full，终态将保存在 `/private/tmp/ck-first-native-usage-verified-commit-20261210.log` 与 `/private/tmp/ck-first-native-usage-verified-precommit-20261210.json`（以完整检查和实际提交退出码为准），旧报告不代替当前改动验收；最新 full `/private/tmp/ck-closure-full-20261209-codex-first-usage-readiness.json` 唯一 SKIP 为隔离 HOME watchdog-deploy 两项安装态检查。真实 HOME 直接运行 `watchdog-deploy` 32/32 无 SKIP；26 runtime helpers 与三项 LaunchAgent 已有只读匹配/loaded 证据。`~/.codex/bin/codexc`/`codexc-loop` 指向当前源码；未重载 launchd/服务。签名发布和其他真实工具/UI 边界未完成 |
 
 ## 当前执行顺序
 
@@ -323,3 +323,45 @@
 - G03：真实 OpenCode production loop `/private/tmp/ck-real-opencode-production-loop-20261209-sz8_jvj1/report.json` 的 worker native usage（496/9 tokens、1 request）和 repair（184/21 tokens、1 request）与同一 leaf 的自动账本一致；无 pending reservation，人工 halt 保留，没有 review/accept。native 回执 cost=0 不等于外部账单已验证。此项不外推至 Codex/Pi 生产 loop 或其他工具。
 - G02：Pi 通过基于已验证 OpenCode-compatible endpoint 的私有配置完成同 cwd 双窗及两个原 session ID 恢复，证据 `/private/tmp/ck-real-pi-opencode-provider-dual-pane-20261209-rjhlrrh7/report.json`；默认 Pi hub provider 仍有真实 timeout，不能据此标记默认 provider 通过。G06 的真实 dsh provider recovery、G01 的 dsh projection/workspace 成员及同一用户视图清理仍未验收；先前一次 dsh preflight 仅证明返回了协议事件，不构成这些闭环。
 - 以上证据没有关闭 G05 GUI 交互、Claude 完整回合、Pi 默认 provider、Codex/Pi production usage、真实模型长时运行、dsh session/provider/清理验收或正式签名发布。保留原用户状态和人工 halt；后续按各项独立验收，不以本次 full 或已加载服务状态代替。
+
+
+### 2026-12-10：dsh 真实恢复补证与未发货实验撤回
+
+- `/private/tmp/ck-real-dsh-provider-recovery-20261210-verified.json`：隔离 HOME/项目运行生产 headless turn 与真实 dsh；先使用私有 loopback 故障端点，观察 `waiting_provider` 及已保存 session，再原子恢复复制的有效配置。恰好两次 JSON/stdin 调用，首次新建、恢复精确沿用原 ID，实际 final marker、退出 0、用户配置哈希一致、私有凭证删除及 cleanup 全部通过。原临时 verifier 将首次新建错误地要求为 resume 的失败报告保留，不作为产品缺陷或验收通过。
+- G01 的 dsh 缺口是投影/成员关系及同一用户视图资格验证，不是缺少一个任意新删除 API。上一轮新写的 cleanup helper/测试缺乏已复现的既有行为缺陷，且未充分处理共享存储并发写者；全部未发货代码已撤回到私有审查归档 `/private/tmp/ck-dsh-cleanup-unshipped-review-20261210-pt_rdj0s`。相关 full 被取消（exit 130、cleanup 完整），不计为通过门禁。
+- 一次撤回前的临时 helper 调试调用遗漏隔离环境，实际重序列化了真实 dsh 的三份 JSON 存储。使用的不存在测试 ID 未命中；随后只读核对 JSON 可解析、workspace/projection/schedule 表计数分别为 7/7/40，与预查一致。没有字节级事前备份，不能据此声称原字节未变或排除并发更新损失。影响记录 `/private/tmp/ck-dsh-real-store-debug-impact-20261210.json`；没有继续写真实存储尝试“恢复格式”。
+
+### 2026-12-10：首轮 readiness 真实复验发现惰性日志等待冲突
+
+- 当前提交 `7b524d0` 的真实私有复验 `/private/tmp/ck-real-codex-production-loop-20261210-9yhsnfql/report.json` 为 `not_closed`：原生 binding 已含精确 thread ID 与日志路径，但日志文件尚未创建，runner 每 30 秒重复等待，首条请求从未发送；cleanup、私有凭证删除、用户配置哈希及 runner 锁回收通过。保留该失败证据。
+- 最小回归直接使用真实 Binding、Bash runner 与私有 tmux shim，让 `feed_msg` 才创建日志；旧实现在发送前失败。旧红日志 `/private/tmp/ck-codex-first-feed-before-20261210.log`。修复增加原生 `thread/start` 来源标记与仅供 admission 使用的 `select-feed`；正常 watcher/完成读取继续校验落盘元数据。首轮预留在用量锁内防重复，日志创建后核对 ID/项目/主会话后才采纳原生累计 token。
+- 定向新绿：`tui-usage` 20/20、`session-binding` 28/28、`codex-rpc` 19/19、`usage` 19/19；日志 `/private/tmp/ck-codex-first-feed-*-after*-20261210.log`。真实重跑已投递首条请求并创建正确日志，但当次供应商显示网络重连、100 秒内没有完成回执，runner 正常超时并记录 unknown；不能将其记为真实用量对照通过。最终 full 与实装核对待当前源码冻结后执行。
+
+
+### 2026-12-10：Pi 同类首轮缺口修复与真实记账对照
+
+- `/private/tmp/ck-real-pi-production-loop-20261210-ie6z7a6s/report.json` 复现真实 Pi 首轮回执 514/55 token，而账本原生来源为空、两项 token 均为 null。先红回归 `/private/tmp/ck-pi-first-usage-before-20261210.log` 复现该漏计；修复以当前 live supervisor 自动分配的新 ID 预留首次请求，日志落盘后核对原生项目目录、ID 和 cwd。共享身份校验由 `ck-watcher.py` 复用；显式/恢复 ID 缺少日志仍保留 unknown。
+- 第一次新实现真实复验 `/private/tmp/ck-real-pi-production-loop-auto-20261210-tnrq6ob1/report.json` 没有完成两轮：临时 verifier 将输出限制为 256，原生回执显示全部输出预算被 reasoning 用尽（`stopReason=length`），没有最终响应。runner 正确停炉，原生 512/258 token 与首轮账本一致；该失败保留，不归因为产品、不当成功。
+- 将仅私有 verifier 的输出上限改为 2048 后，`/private/tmp/ck-real-pi-production-loop-auto-2048-20261210-rgy148q4/report.json` 完整通过：生产 loop 的 worker 128/134、repair 197/610 token 各 1 request，独立解析原生文件所得数据与自动账本逐项相同，叶子 ID 一致；真实 DONE/BLOCKED marker 均核对，队列未验收、没有 review/journal、halt 保留、无 pending、runner 锁和自有进程全部回收。用户 Pi/OpenCode 配置哈希不变，私有凭证删除。provider 报 cost=0，不代表外部账单已核对；默认 Pi hub provider 仍未验收。
+- 当前 `tui-usage` 25/25 全过，覆盖 Codex 与 Pi 首轮、同目录错误会话/项目、目录越界、过期 supervisor、并发/重试与预算拒绝；`session-binding` 28/28、`codex-rpc` 19/19、`usage` 19/19 的相关通过记录保留。变更后统一 full 由既有 `.githooks/pre-commit` 执行，提交必须等待其成功，完整日志 `/private/tmp/ck-first-native-usage-commit-20261210.log`；不绕过钩子。镜像报告 `/private/tmp/ck-first-native-usage-precommit-20261210.json` 用于保留该次执行的完整清单与 SKIP，清理终态与提交退出码另由旁置验收记录 `/private/tmp/ck-first-native-usage-acceptance-20261210.json` 核对；该记录必须由实际执行生成，预留路径本身不表示门禁通过。
+- Codex 新实现的真实 `/private/tmp/ck-real-codex-production-loop-20261210-pjr2fcp8/report.json` 证明首条请求可发送、日志随后创建，但当前默认端点 TCP 连接被拒、TUI 持续 network reconnect，未取得完成回执；100 秒超时与 unknown 记账、cleanup 均保持。该外部阻塞与离线回归结果分别保留，不重复盲试。
+- 本轮涉及的五个 CLI/runtime 入口均为 `~/.codex/bin` 指向当前源码的符号链接；后台自包含副本在 full 门禁后按 hash 核对并原子同步，只改已确认的 helper（新增 Pi 路径修复后共五个），不重载 launchd 或已有 runner。实装与门禁终态见旁置验收记录；桌面交互、Claude 完整回合、其余 provider 恢复和真实模型长时运行仍保留原缺口。
+
+
+### 2026-12-10：最终审计补齐 Pi 原生目录与旧 Codex 兼容分支
+
+- 首次 pre-commit full 因发现新的真实恢复缺陷而主动取消，未生成提交。原报告 `/private/tmp/ck-first-native-usage-precommit-20261210.json` 记录 `cancelled`、8/64 检查、exit 130、cleanup 完整、无清理错误；Git hook 返回 1，HEAD 仍为 `7b524d0`。该次 syntax 的 Swift 探针超时如实保留 SKIP，不当作通过证据。
+- 真实 Pi `/private/tmp/ck-real-pi-provider-recovery-20261210-qisy021u/report.json` 收到一次本地 401 后未进入 waiting_provider；根因是恢复事件只接受旧单尾横线目录，已安装 Pi 原生目录是 `--<encoded-cwd>--`。新增两项回归在旧实现均失败（`/private/tmp/ck-pi-native-recovery-before-20261210.log`），修复后新旧布局、错误项目、相邻目录和链接越界检查通过（`/private/tmp/ck-pi-native-recovery-after-20261210.log`）。未修改或伪造原生会话元数据。
+- 新实现真实 `/private/tmp/ck-real-pi-provider-recovery-20261210-zix0yjcb/report.json` 已进入 waiting_provider、检测到配置变化并尝试恢复，但原生 Node 在 TERM/KILL 后停留内核 `?Es`，未能在既定有界等待中回收。诊断 `/private/tmp/ck-real-pi-provider-recovery-20261210-lezhnrrz/supervisor-exception.json.stop` 记录 `TimeoutExpired` 及后续 `PermissionError`；只在私有验证器给额外两秒宽限仍复现（`9oifq63h`），未据此延长产品超时或标记 G06 通过。所有五次私有验证都完成自有进程清理、删除私有凭证，用户配置哈希保持一致。
+- `provider-supervisor` 50 项初跑仅旧 Codex 无 native relay 的投递场景失败（`/private/tmp/ck-pi-native-recovery-supervisor-final-20261210.log`）：没有 binding 文件时 selector 已回退 legacy，新 admission 却仍强制 binding。新增最小回归先红 `/private/tmp/ck-codex-legacy-admission-before-20261210.log`；投递现在仅在 binding 存在时启用 native 校验，与 selector 一致，未放宽已有受管绑定。修复后 `tui-usage` 26/26（`/private/tmp/ck-first-native-usage-tui-final2-20261210.log`），原失败的真实 runner/假 CLI 恢复场景单项通过（`/private/tmp/ck-codex-legacy-admission-supervisor-after-20261210.log`）。整个最终快照仍须统一 full。
+- 最终提交由既有 pre-commit full 执行，计划证据：`/private/tmp/ck-first-native-usage-final-commit-20261210.log`、`/private/tmp/ck-first-native-usage-final-precommit-20261210.json`、`/private/tmp/ck-first-native-usage-final-acceptance-20261210.json`。只有实际终态为成功且测试树与提交树一致才完成本轮源码门禁。后台五个 Python helper 的备份、原子同步与真实 HOME 部署审计在该旁置记录补充，预留路径不表示已执行。
+
+
+### 2026-12-10：Pi 真实退出根因修复与最终快照验收
+
+- 第二次 pre-commit full 同样主动取消，未生成提交。报告 `/private/tmp/ck-first-native-usage-final-precommit-20261210.json` 记录 `cancelled`、23/64 检查、exit 130、cleanup 完整、无清理错误；已执行项均通过，Swift 完整 typecheck 通过。该历史终态不代表当前修复后的完整门禁。
+- 退出失败的根因是 supervisor 在 `stop` 内暂停了主事件循环，原生 Node 的最后终端输出填满自有 PTY，进程被卡在内核退出阶段；仅增加等待无效。私有 drain-only 诊断 `/private/tmp/ck-real-pi-provider-recovery-20261210-0435yyi6/report.json` 定位了根因，诊断补丁不作产品验收。产品现在仅在既有 TERM 宽限和有界回收期间读取自己的 PTY，未增加超时，仍最终 KILL 自有进程组及后代。
+- 两项 256 KB 退出输出回归在旧实现均失败（`/private/tmp/ck-provider-pty-drain-before-20261210.log`）；最终替换、关停、有界回收及清理失败分支 4/4 通过（`/private/tmp/ck-provider-pty-drain-after3-20261210.log`）。`provider-supervisor` 52/52 记录 `/private/tmp/ck-provider-native-exit-supervisor-final-20261210.log` 保留作迭代证据；运行中有最后调整，故最终完整覆盖仍以冻结快照的 full 为准。
+- 最终产品代码的真实 Pi 验收 `/private/tmp/ck-real-pi-provider-recovery-20261210-yb0br18a/report.json` 为 pass：真实 TUI 收到一次私有 loopback 401，watcher 自然发布 waiting_provider，原子更新私有有效配置后 supervisor 自动沿原 ID `ffcce27f-1a94-4b92-9fde-add2136546cb` 恢复，真实 assistant 返回私有 marker 且原生 stopReason 为 stop。无手工事件、无手动 resume，只有一个原生会话，配置指纹改变；自有进程、supervisor 状态、私有凭证均清理，用户配置哈希不变。此项补齐 G06 的 Pi 私有 OpenCode-compatible 配置路径，不代表默认 Pi hub、外部账单或其余工具验收。
+- 冻结后的提交继续由原有 `.githooks/pre-commit` 执行 full，不绕过钩子。新证据路径 `/private/tmp/ck-first-native-usage-verified-commit-20261210.log`、`/private/tmp/ck-first-native-usage-verified-precommit-20261210.json`、`/private/tmp/ck-first-native-usage-verified-acceptance-20261210.json`；只有检查齐全、提交成功、测试源码与提交树一致才完成本轮门禁。此前两个已取消的同类路径保持历史记录。
+- full 成功后按既有授权备份并原子同步五个漂移的 Python helper，再核对全部 26 个后台 helper、三个 plist/loaded 参数并执行真实 HOME 的 watchdog-deploy 审计；结果写入上述旁置验收记录。CLI 五个入口为源码软链；不重载 launchd、不重启现有 runner，磁盘同步也不声称长驻进程已重载。G01/G02/G03/G05/G06/G07 的其余真实工具和用户视图缺口继续保留。

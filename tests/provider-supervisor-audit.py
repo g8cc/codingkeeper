@@ -177,6 +177,10 @@ session_source=os.environ.get('AUDIT_SESSION_SOURCE')
 session_handle=open(session_source,'rb') if session_source else None
 def stop(signum,frame):
  record({'kind':'stop','pid':os.getpid(),'signal':signum})
+ if os.environ.get('AUDIT_EXIT_OUTPUT'):
+  data=b'x'*262144
+  while data:data=data[os.write(1,data):]
+  record({'kind':'terminal-exit-drained','pid':os.getpid()})
  raise SystemExit(0)
 signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
 record({'kind':'start','pid':os.getpid(),'child':child.pid,'argv':sys.argv[1:],'backend':backend})
@@ -350,6 +354,27 @@ while True:
         evidence = (self.world / 'supervisor.log').read_text() + (state.read_text() if state.exists() else '')
         self.assertNotIn(SECRET, evidence)
 
+    def test_provider_replacement_drains_owned_cli_terminal_exit_output(self):
+        self.environment['AUDIT_EXIT_OUTPUT'] = '1'
+        self.start('pi')
+        previous = self.starts()[0]['pid']
+        self.event()
+        self.configure('pi', 'new')
+        self.wait_for(lambda: len(self.starts()) == 2, 'PTY exit output blocked provider replacement')
+        self.assertTrue(any(row.get('kind') == 'terminal-exit-drained' and row.get('pid') == previous
+                            for row in self.records()), 'old CLI exit output was killed before being drained')
+
+    def test_supervisor_shutdown_drains_owned_cli_terminal_exit_output(self):
+        self.environment['AUDIT_EXIT_OUTPUT'] = '1'
+        self.start('pi')
+        previous = self.starts()[0]['pid']
+        self.process.terminate()
+        self.process.wait(timeout=6)
+        self.assertEqual(self.process.returncode, 143, (self.world / 'supervisor.log').read_text()[-800:])
+        self.assertTrue(any(row.get('kind') == 'terminal-exit-drained' and row.get('pid') == previous
+                            for row in self.records()), 'shutdown left native terminal output undrained')
+        self.assertFalse((self.project / '.codingkeeper/provider-supervisor-17.json').exists())
+
     def test_owned_cli_reaping_is_bounded_when_kernel_never_reports_exit(self):
         spec = importlib.util.spec_from_file_location('ck_supervisor_bounded_stop', SUPERVISOR)
         module = importlib.util.module_from_spec(spec)
@@ -359,7 +384,7 @@ while True:
             self.assertEqual(options, os.WNOHANG, 'stopping an owned CLI must never block in waitpid')
             return 0, 0
         with patch.object(module.os, 'killpg'), patch.object(module.os, 'waitpid', side_effect=unreaped), \
-                patch.object(module.time, 'sleep'), patch.object(module.time, 'monotonic', side_effect=[0, 4]):
+                patch.object(module.time, 'sleep'), patch.object(module.time, 'monotonic', side_effect=[0, 4, 4, 8]):
             with self.assertRaises(subprocess.TimeoutExpired):
                 module.stop(424242)
 
@@ -370,8 +395,8 @@ while True:
             f'spec=importlib.util.spec_from_file_location("ck_stop_failure",{str(SUPERVISOR)!r})\n'
             'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n'
             'real_stop=m.stop\n'
-            'def stop(child):\n'
-            ' real_stop(child)\n'
+            'def stop(child, master=None):\n'
+            ' real_stop(child, master)\n'
             ' raise subprocess.TimeoutExpired("owned CLI did not reap",3)\n'
             'm.stop=stop\n'
             'sys.exit(m.main())\n')
@@ -658,7 +683,7 @@ while True:
         self.event('ambiguous continued session must remain unbound')
         self.assertEqual(event_path.read_bytes(), before)
 
-    def assert_native_event_is_bound(self, tool):
+    def assert_native_event_is_bound(self, tool, *, native_directory=False):
         self.start(tool)
         control = json.loads((self.project / '.codingkeeper/provider-supervisor-17.json').read_text())
         session_id = control['session_id']
@@ -668,7 +693,8 @@ while True:
                    'message': {'role': 'user', 'content': 'task'}}
             mismatch = dict(row, sessionId='wrong-native-session')
         else:
-            directory = self.home / '.pi/agent/sessions' / ('-' + str(self.project).replace('/', '-') + '-')
+            suffix = '--' if native_directory else '-'
+            directory = self.home / '.pi/agent/sessions' / ('-' + str(self.project).replace('/', '-') + suffix)
             row = {'type': 'session', 'id': session_id, 'cwd': str(self.project)}
             mismatch = dict(row, id='wrong-native-session')
         directory.mkdir(parents=True, exist_ok=True)
@@ -705,6 +731,42 @@ while True:
 
     def test_pi_provider_events_require_the_bound_session_id(self):
         self.assert_native_event_is_bound('pi')
+
+    def test_pi_native_directory_provider_event_recovers_the_bound_session(self):
+        self.assert_native_event_is_bound('pi', native_directory=True)
+
+    def test_pi_native_event_path_rejects_sibling_projects_and_directory_escapes(self):
+        spec = importlib.util.spec_from_file_location('ck_native_pi_path_probe', SUPERVISOR)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = self.home / '.pi/agent/sessions'
+        project = str(self.project)
+        native = root / ('--' + project.lstrip('/').replace('/', '-') + '--')
+        legacy = root / ('-' + project.replace('/', '-') + '-')
+        sibling = root / ('--' + project.lstrip('/').replace('/', '-') + '-sibling--')
+        row = dict(type='session', id=SESSION, cwd=project)
+        for directory in (native, legacy, sibling):
+            directory.mkdir(parents=True)
+            (directory / 'owned.jsonl').write_text(json.dumps(row) + '\n')
+        outside = self.world / 'outside'
+        outside.mkdir()
+        (outside / 'owned.jsonl').write_text(json.dumps(row) + '\n')
+        with patch.dict(os.environ, self.environment):
+            for directory in (native, legacy):
+                with self.subTest(directory=directory.name):
+                    self.assertEqual(module._native_session_file_id('pi', str(directory / 'owned.jsonl'), project), SESSION)
+            self.assertEqual(module._native_session_file_id('pi', str(sibling / 'owned.jsonl'), project), '')
+            bad = native / 'wrong-project.jsonl'
+            bad.write_text(json.dumps(dict(row, cwd=str(self.project / 'other'))) + '\n')
+            self.assertEqual(module._native_session_file_id('pi', str(bad), project), '')
+            linked = native / 'linked.jsonl'
+            linked.symlink_to(outside / 'owned.jsonl')
+            self.assertEqual(module._native_session_file_id('pi', str(linked), project), '')
+            for entry in native.iterdir():
+                entry.unlink()
+            native.rmdir()
+            native.symlink_to(outside, target_is_directory=True)
+            self.assertEqual(module._native_session_file_id('pi', str(native / 'owned.jsonl'), project), '')
 
     def test_ambiguous_claude_continue_cannot_publish_a_session_event(self):
         self.assert_ambiguous_continue_unbound('claude')

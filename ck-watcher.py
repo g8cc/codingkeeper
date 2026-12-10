@@ -172,37 +172,48 @@ def unique_project_rollout(directory, project, owner=None):
     return next(iter(matches)) if len(matches) == 1 else ''
 
 
-def managed_file_rollout(tool, directory, project, pane, owner, generation):
-    """Resolve only the session explicitly owned by a live supervisor generation."""
+def managed_file_record(tool, project, pane, owner, generation):
+    """Read only the identity owned by this live supervisor generation."""
     if (tool not in ('claude', 'pi') or not re.fullmatch(r'%[0-9]+', str(pane)) or
             not str(owner).isdecimal() or int(owner) <= 1 or
             not re.fullmatch(r'[a-f0-9]{32}', str(generation))):
-        return ''
+        return {}
     project = os.path.realpath(project)
-    directory = Path(directory).resolve()
     state_dir = Path(project) / '.codingkeeper'
     if state_dir.is_symlink():
-        return ''
+        return {}
     state = state_dir / ('provider-supervisor-' + str(pane)[1:] + '.json')
     try:
         fd = os.open(state, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_size > 65536:
-                return ''
+                return {}
             record = json.loads(stream.read(65537))
         expected = {'tool': tool, 'pane': pane, 'owner': str(owner),
                     'project': project, 'generation': generation}
         if not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items()):
-            return ''
+            return {}
         pid = record.get('pid')
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-            return ''
+            return {}
         os.kill(pid, 0)
         session_id = record.get('session_id')
         if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', session_id):
-            return ''
+            return {}
     except (OSError, ValueError, TypeError, json.JSONDecodeError, RecursionError):
+        return {}
+
+    return record
+
+
+def managed_file_rollout(tool, directory, project, pane, owner, generation):
+    """Resolve only the session explicitly owned by a live supervisor generation."""
+    record = managed_file_record(tool, project, pane, owner, generation)
+    if not record:
         return ''
+    project = os.path.realpath(project)
+    directory = Path(directory).resolve()
+    session_id = record['session_id']
 
     matches = set()
     for path in directory.glob('*.jsonl'):

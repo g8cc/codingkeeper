@@ -68,7 +68,14 @@ class CodexRpcAudit(unittest.TestCase):
         self.response()
         self.assertEqual(self.events[-1]['thread_id'], A)
         self.assertFalse(Path(self.events[-1]['source']).exists())
-        self.assertEqual(set(self.events[-1]), {'state', 'thread_id', 'source', 'project'})
+        self.assertEqual(set(self.events[-1]), {'state', 'thread_id', 'source', 'project', 'new_thread'})
+
+    def test_only_thread_start_proves_an_empty_new_conversation(self):
+        for index, method in enumerate(('thread/start', 'thread/resume', 'thread/fork'), 1):
+            with self.subTest(method=method):
+                self.request(index, method, **({} if method == 'thread/start' else {'threadId': A}))
+                self.response(index)
+                self.assertIs(self.events[-1].get('new_thread'), method == 'thread/start')
 
     def test_broadcast_and_unrelated_rpc_cannot_bind_or_replace(self):
         self.request(); self.response()

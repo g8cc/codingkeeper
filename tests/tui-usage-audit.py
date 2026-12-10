@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -141,11 +142,12 @@ class TuiUsageAudit(unittest.TestCase):
         self.assertEqual((row['input_tokens'], row['cost_micros'], row['request_count']), (None, None, 1))
         self.assertEqual(row['status'], 'timeout')
 
-    def shell(self, body):
+    def shell(self, body, *, actual_selection=False):
+        selection = '' if actual_selection else 'find_rollout() { printf "%s" "$PWD/rollout.jsonl"; }\n'
         script = ('source ' + shlex.quote(str(ROOT / 'codexc-loop')) + '\n'
                   'ck_run_check() { return 0; }\nrequire_gate_check() { return 0; }\n'
-                  'pane="%1"\nfind_rollout() { printf "%s" "$PWD/rollout.jsonl"; }\n'
-                  'feed_msg() { printf sent >> sent; }\n' + body)
+                  'pane="%1"\n'
+                  + selection + 'feed_msg() { printf sent >> sent; }\n' + body)
         result = subprocess.run(['/bin/bash', '-c', script, str(ROOT / 'codexc-loop')], cwd=self.project, env=self.env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -199,13 +201,242 @@ tui_usage_finish success 0
         self.assertEqual(list((self.project / '.codingkeeper/usage-attempts').iterdir()), [])
 
 
+    def managed_pending(self, *, new_thread=True):
+        spec = importlib.util.spec_from_file_location('ck_tui_pending_binding', ROOT / 'ck-session.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.sid = '21a1e211-6de4-7b12-a07f-217fd0c2cef4'
+        home = self.project / 'home/.codex'
+        (home / 'sessions').mkdir(parents=True)
+        self.rollout = home / 'sessions' / ('rollout-' + self.sid + '.jsonl')
+        binding = module.Binding(self.project, 'codex', '%1', str(os.getpid()), 'a' * 32)
+        binding.prepare()
+        attempt = binding.begin()
+        self.assertTrue(binding.claim(attempt))
+        self.assertTrue(binding.publish(attempt, dict(state='bound', thread_id=self.sid,
+            source=str(self.rollout), project=str(self.project), new_thread=new_thread)))
+        binary = self.project / 'bin'
+        binary.mkdir()
+        tmux = binary / 'tmux'
+        tmux.write_text('#!/bin/bash\ncase "$1" in\nshow-option) printf "%s" ' +
+                        shlex.quote(str(os.getpid())) + ';;\ndisplay-message) printf "%s" ' +
+                        shlex.quote(str(self.project)) + ';;\nesac\n')
+        tmux.chmod(0o700)
+        self.env.update(PATH=str(binary) + ':' + self.env.get('PATH', os.defpath),
+                        CODEX_HOME=str(home), CODEXC_TOOL='codex',
+                        CK_SESSION_BINDING_SCRIPT=str(ROOT / 'ck-session.py'),
+                        CK_PROVIDER_GENERATION='a' * 32, CODEXC_NATIVE_READY_TIMEOUT='0')
+        return binding
+
+    def test_managed_codex_new_thread_sends_before_transcript_creation_and_accounts_first_turn(self):
+        self.managed_pending()
+        records = [dict(type='session_meta', payload=dict(id=self.sid, cwd=str(self.project), source='cli')),
+                   self.tc(23, 7), dict(type='event_msg', payload=dict(type='task_complete'))]
+        encoded = shlex.quote(''.join(json.dumps(row) + '\n' for row in records))
+        self.shell('feed_msg() { printf sent > sent; printf "%s" ' + encoded + ' > "$rollout"; }\n'
+                   'feed_turn "private first task" worker || exit $?\n'
+                   'tui_usage_finish success 0 || exit $?\n', actual_selection=True)
+        self.assertTrue((self.project / 'sent').is_file())
+        rows = [json.loads(line) for line in (self.project / '.codingkeeper/usage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['input_tokens'], rows[0]['output_tokens'], rows[0]['request_count']), (23, 7, 1))
+        self.assertEqual(rows[0]['native']['source'], str(self.rollout))
+        self.assertEqual(rows[0]['native']['baseline'], dict(input_tokens=0, output_tokens=0))
+        self.assertFalse(list((self.project / '.codingkeeper/usage-attempts').iterdir()))
+
+    def test_managed_codex_missing_resumed_transcript_never_sends_or_reserves(self):
+        self.managed_pending(new_thread=False)
+        self.assertEqual(self.shell('feed_turn "missing history" worker; printf "rc=%s" "$?"',
+                                    actual_selection=True), 'rc=1')
+        self.assertFalse((self.project / 'sent').exists())
+        self.assertFalse((self.project / '.codingkeeper/usage.jsonl').exists())
+        self.assertFalse((self.project / '.codingkeeper/usage-attempts').exists())
+
+    def test_new_codex_creation_reservation_cannot_be_reused_after_failed_delivery(self):
+        self.managed_pending()
+        result = self.shell('feed_msg() { printf sent >> sent; return 1; }\n'
+                            'feed_turn "first delivery" worker; printf "first=%s " "$?"\n'
+                            'feed_turn "retry without transcript" worker; printf "second=%s" "$?"',
+                            actual_selection=True)
+        self.assertEqual(result, 'first=1 second=1')
+        self.assertTrue((self.project / 'sent').is_file())
+        self.assertEqual((self.project / 'sent').read_text(), 'sent')
+        rows = [json.loads(line) for line in (self.project / '.codingkeeper/usage.jsonl').read_text().splitlines()]
+        self.assertEqual([row['status'] for row in rows], ['failed'])
+        self.assertIsNone(rows[0]['input_tokens'])
+        self.assertTrue((self.project / '.codingkeeper/loop.halt').is_file())
+
+    def pending_native(self):
+        self.managed_pending()
+        with patch.dict(os.environ, CODEX_HOME=self.env['CODEX_HOME']):
+            return self.m.snapshot_managed_native(self.project, 'codex', str(self.rollout), 0,
+                                                  None, '%1', str(os.getpid()), 'a' * 32)
+
+    def test_pending_native_requires_exact_materialized_metadata(self):
+        native = self.pending_native()
+        for change in (dict(id='31a1e211-6de4-7b12-a07f-217fd0c2cef4'),
+                       dict(cwd=str(self.project / 'other')), dict(parentThreadId=self.sid),
+                       dict(source='subagent'), dict(source={'subagent': {}})):
+            with self.subTest(change=change):
+                meta = dict(id=self.sid, cwd=str(self.project), source='cli')
+                meta.update(change)
+                self.write([dict(type='session_meta', payload=meta), self.tc(900, 90)])
+                self.assertEqual(self.m.native_records(native, str(self.rollout)), [])
+
+    def test_pending_creation_cannot_be_reserved_concurrently_or_after_settlement(self):
+        native = self.pending_native()
+        attempt = self.m.begin(self.project, 'worker', 'codex', 'first', native=native)
+        with self.assertRaises(self.m.UsageError):
+            self.m.begin(self.project, 'repair', 'codex', 'second', native=native)
+        row = self.m.finish_native(attempt, str(self.rollout), 'failed', 1)
+        self.assertIsNone(row['input_tokens'])
+        with self.assertRaises(self.m.UsageError):
+            self.m.begin(self.project, 'repair', 'codex', 'third', native=native)
+        self.assertFalse(list((self.project / '.codingkeeper/usage-attempts').iterdir()))
+
+    def test_metadata_created_between_selection_and_admission_uses_one_initial_baseline(self):
+        self.managed_pending()
+        self.write([dict(type='session_meta', payload=dict(id=self.sid, cwd=str(self.project), source='cli'))])
+        with patch.dict(os.environ, CODEX_HOME=self.env['CODEX_HOME']):
+            native = self.m.snapshot_managed_native(self.project, 'codex', str(self.rollout),
+                         self.rollout.stat().st_size, None, '%1', str(os.getpid()), 'a' * 32)
+        attempt = self.m.begin(self.project, 'worker', 'codex', 'first', native=native)
+        with self.assertRaises(self.m.UsageError):
+            self.m.begin(self.project, 'worker', 'codex', 'second', native=native)
+        self.append([self.tc(5, 2)])
+        row = self.m.finish_native(attempt, str(self.rollout), 'success', 0)
+        self.assertEqual((row['input_tokens'], row['output_tokens']), (5, 2))
+
+    def test_budget_denial_keeps_new_thread_eligible_for_its_first_feed(self):
+        native = self.pending_native()
+        budget = self.project / '.codingkeeper/usage-budget.json'
+        budget.write_text('{"max_requests":0}')
+        with self.assertRaises(self.m.BudgetExceeded):
+            self.m.begin(self.project, 'worker', 'codex', 'first', native=native)
+        budget.unlink()
+        attempt = self.m.begin(self.project, 'worker', 'codex', 'first', native=native)
+        self.write([dict(type='session_meta', payload=dict(id=self.sid, cwd=str(self.project), source='cli')),
+                    self.tc(8, 3)])
+        row = self.m.finish_native(attempt, str(self.rollout), 'success', 0)
+        self.assertEqual((row['input_tokens'], row['output_tokens'], row['request_count']), (8, 3, 1))
+
+    def managed_pi_pending(self, *, new_session=True):
+        self.sid = '31a1e211-6de4-7b12-a07f-217fd0c2cef4'
+        home = self.project / 'home/.pi/agent'
+        directory = home / 'sessions' / ('-' + str(self.project).replace('/', '-') + '--')
+        directory.mkdir(parents=True)
+        self.rollout = directory / ('new_' + self.sid + '.jsonl')
+        control = dict(tool='pi', pane='%1', owner=str(os.getpid()), pid=os.getpid(),
+                       project=str(self.project), generation='a' * 32,
+                       session_id=self.sid, session_pending=new_session)
+        (self.project / '.codingkeeper/provider-supervisor-1.json').write_text(json.dumps(control))
+        binary = self.project / 'bin'
+        binary.mkdir()
+        tmux = binary / 'tmux'
+        tmux.write_text('#!/bin/bash\ncase "$1" in\nshow-option) printf "%s" ' +
+                        shlex.quote(str(os.getpid())) + ';;\ndisplay-message) printf "%s" ' +
+                        shlex.quote(str(self.project)) + ';;\nesac\n')
+        tmux.chmod(0o700)
+        self.env.update(PATH=str(binary) + ':' + self.env.get('PATH', os.defpath),
+                        PI_DIR=str(home), PI_CODING_AGENT_DIR=str(home), CODEXC_TOOL='pi',
+                        CK_PROVIDER_GENERATION='a' * 32, EXPECTED_PI_ROLLOUT=str(self.rollout))
+
+    def test_managed_pi_new_session_accounts_first_receipt_after_lazy_log_creation(self):
+        self.managed_pi_pending()
+        records = [dict(type='session', id=self.sid, cwd=str(self.project)),
+                   dict(type='message', id='first', message=dict(role='assistant', stopReason='stop',
+                       usage=dict(input=19, output=4, cost=dict(total=0.000003))))]
+        encoded = shlex.quote(''.join(json.dumps(row) + '\n' for row in records))
+        self.shell('feed_msg() { printf sent > sent; printf "%s" ' + encoded + ' > "$EXPECTED_PI_ROLLOUT"; }\n'
+                   'feed_turn "private Pi first task" worker || exit $?\n'
+                   'tui_usage_finish success 0 || exit $?\n', actual_selection=True)
+        self.assertTrue((self.project / 'sent').is_file())
+        rows = [json.loads(line) for line in (self.project / '.codingkeeper/usage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['input_tokens'], rows[0]['output_tokens'], rows[0]['cost_micros'], rows[0]['request_count']),
+                         (19, 4, 3, 1))
+        self.assertEqual(rows[0]['native']['session_id'], self.sid)
+        self.assertFalse(list((self.project / '.codingkeeper/usage-attempts').iterdir()))
+
+    def test_pi_explicit_identity_with_missing_history_remains_unknown(self):
+        self.managed_pi_pending(new_session=False)
+        self.shell('feed_turn "unproven Pi history" worker || exit $?\n'
+                   'tui_usage_finish failed 1 || exit $?\n', actual_selection=True)
+        rows = [json.loads(line) for line in (self.project / '.codingkeeper/usage.jsonl').read_text().splitlines()]
+        self.assertIsNone(rows[0]['input_tokens'])
+        self.assertIsNone(rows[0]['output_tokens'])
+        self.assertEqual(rows[0]['request_count'], 1)
+
+    def pending_pi_native(self):
+        self.managed_pi_pending()
+        with patch.dict(os.environ, PI_DIR=self.env['PI_DIR'], PI_CODING_AGENT_DIR=self.env['PI_DIR']):
+            return self.m.snapshot_managed_native(self.project, 'pi', '', 0, None,
+                                                  '%1', str(os.getpid()), 'a' * 32)
+
+    def test_pending_pi_receipts_require_exact_id_project_and_directory(self):
+        native = self.pending_pi_native()
+        usage = dict(type='message', id='first', message=dict(role='assistant', usage=dict(input=90, output=9)))
+        for changes in (dict(id='other'), dict(cwd=str(self.project / 'other'))):
+            with self.subTest(changes=changes):
+                header = dict(type='session', id=self.sid, cwd=str(self.project))
+                header.update(changes)
+                self.write([header, usage])
+                self.assertEqual(self.m.native_records(native, str(self.rollout)), [])
+        self.write([dict(type='session', id=self.sid, cwd=str(self.project)), usage])
+        outside = self.project / 'other.jsonl'
+        outside.write_bytes(self.rollout.read_bytes())
+        self.assertEqual(self.m.native_records(native, str(outside)), [])
+        self.assertEqual(len(self.m.native_records(native, str(self.rollout))), 2)
+
+    def test_pending_pi_reservation_deduplicates_id_without_colliding_with_another_new_session(self):
+        native = self.pending_pi_native()
+        first = self.m.begin(self.project, 'worker', 'pi', 'first', native=native)
+        with self.assertRaises(self.m.UsageError):
+            self.m.begin(self.project, 'repair', 'pi', 'duplicate', native=native)
+        other = dict(native, session_id='41a1e211-6de4-7b12-a07f-217fd0c2cef4')
+        second = self.m.begin(self.project, 'worker', 'pi', 'sibling', native=other)
+        self.m.finish_native(first, '', 'cancelled', 125)
+        self.m.finish_native(second, '', 'cancelled', 125)
+        with self.assertRaises(self.m.UsageError):
+            self.m.begin(self.project, 'repair', 'pi', 'retry', native=native)
+        self.assertFalse(list((self.project / '.codingkeeper/usage-attempts').iterdir()))
+
+    def test_managed_pi_usage_rejects_stale_supervisor_generation_before_delivery(self):
+        self.managed_pi_pending()
+        path = self.project / '.codingkeeper/provider-supervisor-1.json'
+        record = json.loads(path.read_text())
+        record['generation'] = 'b' * 32
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.shell('feed_turn "stale identity" worker; printf "rc=%s" "$?"',
+                                    actual_selection=True), 'rc=1')
+        self.assertFalse((self.project / 'sent').exists())
+        self.assertFalse((self.project / '.codingkeeper/usage.jsonl').exists())
+
+    def test_codex_without_native_relay_binding_keeps_legacy_usage_admission(self):
+        binding = self.managed_pending()
+        binding.path.unlink()
+        self.write([dict(type='session_meta', payload=dict(id=self.sid, cwd=str(self.project), source='cli'))])
+        self.env['EXPECTED_ROLLOUT'] = str(self.rollout)
+        self.shell('''
+find_rollout() { printf '%s' "$EXPECTED_ROLLOUT"; }
+feed_msg() {
+  printf sent > sent
+  printf '%s\n' '{"type":"token_usage_record","payload":{"response_id":"legacy","usage":{"input_tokens":6,"output_tokens":2}}}' >> "$EXPECTED_ROLLOUT"
+}
+feed_turn 'legacy fallback task' worker || exit $?
+tui_usage_finish success 0 || exit $?
+''', actual_selection=True)
+        rows = [json.loads(line) for line in (self.project / '.codingkeeper/usage.jsonl').read_text().splitlines()]
+        self.assertEqual((rows[0]['input_tokens'], rows[0]['output_tokens'], rows[0]['request_count']), (6, 2, 1))
+        self.assertTrue((self.project / 'sent').is_file())
+
     def test_managed_codex_first_feed_waits_for_exact_session_and_usage_watermark(self):
         older = {'type': 'token_usage_record', 'payload': {
             'response_id': 'older', 'usage': {'input_tokens': 900, 'output_tokens': 90}}}
-        self.write([older])
-        self.env['CODEXC_TOOL'] = 'codex'
+        self.managed_pending()
+        self.write([dict(type='session_meta', payload=dict(id=self.sid, cwd=str(self.project), source='cli')), older])
+        self.env['EXPECTED_ROLLOUT'] = str(self.rollout)
         result = self.shell(r'''
-CK_SESSION_BINDING_SCRIPT=/fixture/ck-session.py
 CK_PROVIDER_GENERATION=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 CODEXC_NATIVE_READY_TIMEOUT=2
 find_rollout() {
@@ -213,12 +444,12 @@ find_rollout() {
   [ ! -f find-calls ] || find_calls="$(cat find-calls)"
   find_calls=$((find_calls + 1))
   printf '%s' "$find_calls" > find-calls
-  if [ "$find_calls" -ge 2 ]; then printf '%s' "$PWD/rollout.jsonl"; fi
+  if [ "$find_calls" -ge 2 ]; then printf '%s' "$EXPECTED_ROLLOUT"; fi
 }
 sleep() { :; }
 feed_msg() {
   printf sent > sent
-  printf '%s\n' '{"type":"token_usage_record","payload":{"response_id":"current","usage":{"input_tokens":8,"output_tokens":3}}}' >> rollout.jsonl
+  printf '%s\n' '{"type":"token_usage_record","payload":{"response_id":"current","usage":{"input_tokens":8,"output_tokens":3}}}' >> "$EXPECTED_ROLLOUT"
 }
 feed_turn 'private task' worker || exit $?
 tui_usage_finish success 0 || exit $?

@@ -116,7 +116,7 @@ class SessionTracker:
             if selected is None or (method == 'thread/resume' and selected['thread_id'] != desired):
                 self.publish('invalid')
                 return
-            self.publish('bound', **selected)
+            self.publish('bound', new_thread=(method == 'thread/start'), **selected)
 
 
 class WebSocketObserver:

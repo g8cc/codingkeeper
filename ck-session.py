@@ -167,7 +167,7 @@ class Binding:
             state = event.get('state')
             if state not in ('pending', 'bound', 'invalid'):
                 state = 'invalid'
-            for key in ('source', 'thread_id'):
+            for key in ('source', 'thread_id', 'new_thread'):
                 record.pop(key, None)
             record['state'] = state
             if state == 'bound':
@@ -179,13 +179,13 @@ class Binding:
                 except ValueError:
                     valid = False
                 if valid:
-                    record.update(thread_id=sid, source=source)
+                    record.update(thread_id=sid, source=source, new_thread=event.get('new_thread') is True)
                 else:
                     record['state'] = 'invalid'
             atomic(self.path, record)
             return True
 
-    def source(self):
+    def source(self, *, for_feed=False):
         record = self.current()
         if (record.get('state') != 'bound' or
                 not alive(record.get('supervisor'), record.get('supervisor_birth')) or
@@ -195,6 +195,18 @@ class Binding:
         if not isinstance(source, str) or not isinstance(sid, str):
             return ''
         home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+        # A thread/start response identifies a new main thread before Codex
+        # creates its transcript. Only admission may use that absent path;
+        # watchers and completion consumers still require on-disk metadata.
+        if for_feed and record.get('new_thread') is True and not os.path.lexists(source):
+            path = Path(source)
+            try:
+                if (path.is_absolute() and path.name.endswith('-' + sid + '.jsonl') and
+                        path.resolve().is_relative_to((home / 'sessions').resolve())):
+                    return source
+            except (OSError, ValueError, RuntimeError):
+                pass
+            return ''
         watcher = load_module('ck_binding_metadata', 'ck-watcher.py')
         meta = watcher.codex_metadata(source, home / 'sessions')
         if (not meta or meta.get('id') != sid or os.path.realpath(meta['cwd']) != self.project or
@@ -207,7 +219,7 @@ class Binding:
             record = self.current(attempt)
             if not record or record.get('supervisor') != os.getpid() or record.get('supervisor_birth') != birth(os.getpid()):
                 return False
-            for key in ('source', 'thread_id', 'observer', 'observer_birth'):
+            for key in ('source', 'thread_id', 'new_thread', 'observer', 'observer_birth'):
                 record.pop(key, None)
             record['state'] = 'invalid'
             atomic(self.path, record)
@@ -477,14 +489,14 @@ def main():
         serve_relay(sys.argv[2:])
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('prepare', 'select', 'release'))
+    parser.add_argument('operation', choices=('prepare', 'select', 'select-feed', 'release'))
     parser.add_argument('tool')
     parser.add_argument('pane')
     parser.add_argument('owner')
     parser.add_argument('generation')
     parser.add_argument('project')
     args = parser.parse_args()
-    if args.operation == 'select' and not args.generation:
+    if args.operation in ('select', 'select-feed') and not args.generation:
         return 3  # Explicit unmanaged/legacy path; not an empty managed result.
     try:
         binding = Binding(args.project, args.tool, args.pane, args.owner, args.generation)
@@ -493,9 +505,9 @@ def main():
         elif args.operation == 'release':
             binding.release()
         else:
-            sys.stdout.write(binding.source())
+            sys.stdout.write(binding.source(for_feed=args.operation == 'select-feed'))
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        if args.operation != 'select':
+        if args.operation not in ('select', 'select-feed'):
             print('CodingKeeper: session binding could not be prepared', file=sys.stderr)
             return 1
     return 0

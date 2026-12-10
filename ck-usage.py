@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from contextlib import closing, contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -324,6 +325,15 @@ def begin(project, phase, tool, leaf_id, task='', owner_pid=None, native=None):
             save_rows(ledger, rows)
             for path in recovered:
                 path.unlink(missing_ok=True)
+        if isinstance(native, dict) and (native.get('pending_creation') or native.get('initial_baseline')):
+            # A new thread has exactly one admission before its transcript exists.
+            # Keep that claim across failed delivery, settlement and crash recovery.
+            previous = rows + [json.loads(read_regular(path, 64 * 1024)) for path in live]
+            if any(isinstance(row.get('native'), dict) and row['native'].get('tool') == tool and
+                   ((native.get('session_id') and row['native'].get('session_id') == native['session_id']) or
+                    (native.get('source') and row['native'].get('source') == native['source']))
+                   for row in previous):
+                raise UsageError('new native transcript has already been reserved')
         check_budget(budget(project), totals(rows), len(live))
         atomic_write(attempts / token, json.dumps(record, sort_keys=True) + '\n')
     return str(attempts / token)
@@ -676,7 +686,47 @@ def codex_total(record):
     return {key: total[key] for key in ('input_tokens', 'output_tokens')}
 
 
-def snapshot_native(tool, source, cursor, database=None):
+def snapshot_managed_native(project, tool, source, cursor, database, pane, owner, generation):
+    """Validate a live exact identity before admitting a managed TUI feed."""
+    if tool == 'pi':
+        spec = importlib.util.spec_from_file_location('ck_usage_watcher', Path(__file__).with_name('ck-watcher.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        project = os.path.realpath(project)
+        home = Path(os.environ.get('PI_CODING_AGENT_DIR') or os.environ.get('PI_DIR') or Path.home() / '.pi/agent')
+        sessions = home / 'sessions'
+        directory = sessions / ('-' + project.replace('/', '-') + '-')
+        if not directory.is_dir():
+            directory = sessions / ('-' + project.rstrip('/').replace('/', '-') + '--')
+        record = module.managed_file_record(tool, project, pane, owner, generation)
+        if not record:
+            raise UsageError('native identity does not match the live pane binding')
+        selected = module.managed_file_rollout(tool, directory, project, pane, owner, generation)
+        if source:
+            if selected != source:
+                raise UsageError('native source does not match the live pane binding')
+            return snapshot_native(tool, source, cursor, database=database)
+        if record.get('session_pending') is not True:
+            return snapshot_native(tool, source, cursor, database=database)
+        if int(cursor) != 0 or selected:
+            raise UsageError('new Pi transcript changed before admission')
+        return dict(tool=tool, source='', cursor=0, available=False, pending_creation=True,
+                    session_id=record['session_id'], project=project, sessions_root=str(directory.resolve()))
+    if tool != 'codex':
+        raise UsageError('unsupported managed native admission tool')
+    spec = importlib.util.spec_from_file_location('ck_usage_session', Path(__file__).with_name('ck-session.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    binding = module.Binding(project, tool, pane, owner, generation)
+    record = binding.current()
+    if not source or binding.source(for_feed=True) != source:
+        raise UsageError('native source does not match the live pane binding')
+    fresh = ({'session_id': record.get('thread_id'), 'project': binding.project}
+             if record.get('new_thread') is True else None)
+    return snapshot_native(tool, source, cursor, database=database, new_session=fresh)
+
+
+def snapshot_native(tool, source, cursor, database=None, *, new_session=None):
     """Capture a byte/sequence watermark and file identity before key delivery."""
     if tool not in ('codex', 'claude', 'pi', 'opencode'):
         raise UsageError('invalid native usage tool')
@@ -695,6 +745,18 @@ def snapshot_native(tool, source, cursor, database=None):
     try:
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
+        if tool == 'codex' and new_session and cursor == 0:
+            sid, project = new_session.get('session_id'), new_session.get('project')
+            path = Path(source)
+            home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+            if (not isinstance(sid, str) or str(uuid.UUID(sid)) != sid or
+                    not isinstance(project, str) or not Path(project).is_absolute() or
+                    not path.is_absolute() or not path.name.endswith('-' + sid + '.jsonl') or
+                    not path.resolve().is_relative_to((home / 'sessions').resolve()) or path.is_symlink()):
+                raise UsageError('invalid new Codex transcript identity')
+            result.update(pending_creation=True, initial_baseline=True, session_id=sid,
+                          project=os.path.realpath(project), sessions_root=str((home / 'sessions').resolve()),
+                          baseline={'input_tokens': 0, 'output_tokens': 0})
         return result
     try:
         info = os.fstat(fd)
@@ -711,7 +773,12 @@ def snapshot_native(tool, source, cursor, database=None):
             if start:
                 boundary = raw.find(b'\n')
                 raw = raw[boundary + 1:] if boundary >= 0 else b''
-            for record in reversed(json_records(raw)):
+            records = json_records(raw)
+            if (new_session and not start and records and
+                    all(record.get('type') in ('session_meta', 'turn_context') for record in records)):
+                # Metadata may materialize between selection and admission.
+                result.update(initial_baseline=True, baseline={'input_tokens': 0, 'output_tokens': 0})
+            for record in reversed(records):
                 total = codex_total(record)
                 if total is not None:
                     result['baseline'] = total
@@ -722,12 +789,23 @@ def snapshot_native(tool, source, cursor, database=None):
 
 
 def native_records(native, source):
-    if not isinstance(native, dict) or source != native.get('source') or not native.get('available'):
+    if not isinstance(native, dict):
+        return []
+    pending = native.get('tool') in ('codex', 'pi') and native.get('pending_creation') is True
+    if source != native.get('source') and not (pending and native.get('tool') == 'pi'):
+        return []
+    if not native.get('available') and not pending:
         return []
     tool, cursor = native.get('tool'), native.get('cursor')
     if type(cursor) is not int or cursor < 0:
         raise ValueError('invalid native usage cursor')
     target = native.get('database') if tool == 'opencode' else source
+    if pending:
+        path, directory = Path(source), Path(native['sessions_root'])
+        if (not path.is_absolute() or path.suffix != '.jsonl' or
+                not path.resolve().is_relative_to(directory) or
+                (tool == 'pi' and path.parent.resolve() != directory)):
+            return []
     try:
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -735,7 +813,7 @@ def native_records(native, source):
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or
-                (info.st_dev, info.st_ino) != (native.get('device'), native.get('inode'))):
+                (not pending and (info.st_dev, info.st_ino) != (native.get('device'), native.get('inode')))):
             return []
         if tool == 'opencode':
             with closing(sqlite3.connect(Path(target).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
@@ -756,7 +834,23 @@ def native_records(native, source):
             if os.read(fd, 1) != b'\n':
                 boundary = raw.find(b'\n')
                 raw = raw[boundary + 1:] if boundary >= 0 else b''
-        return json_records(raw)
+        records = json_records(raw)
+        if pending:
+            # No inode existed at admission: accept only the exact main-session
+            # metadata from the file descriptor we just read, before its usage.
+            first = records[0] if records else {}
+            meta = (first if tool == 'pi' and first.get('type') == 'session' else
+                    first.get('payload') if tool == 'codex' and first.get('type') == 'session_meta' else None)
+            if not isinstance(meta, dict):
+                return []
+            cwd, origin = meta.get('cwd'), meta.get('source')
+            if (cursor != 0 or meta.get('id') != native.get('session_id') or
+                    not isinstance(cwd, str) or not Path(cwd).is_absolute() or
+                    os.path.realpath(cwd) != native.get('project') or meta.get('parentThreadId') or
+                    (isinstance(origin, dict) and 'subagent' in origin) or
+                    (isinstance(origin, str) and origin.lower().startswith('subagent'))):
+                return []
+        return records
     finally:
         os.close(fd)
 
@@ -881,6 +975,7 @@ def main(argv=None):
     begin_parser.add_argument('--native-source')
     begin_parser.add_argument('--native-cursor', default='0')
     begin_parser.add_argument('--native-database')
+    begin_parser.add_argument('--native-binding', nargs=3, metavar=('PANE', 'OWNER', 'GENERATION'))
     begin_parser.add_argument('--owner-pid', type=int,
                               help='live caller process that owns this attempt')
     finish_parser = sub.add_parser('finish')
@@ -911,9 +1006,13 @@ def main(argv=None):
             task = args.task
             if args.task_file:
                 task = read_regular(args.task_file, 1024 * 1024).decode('utf-8')
-            native = (snapshot_native(args.tool, args.native_source, args.native_cursor,
-                                      database=args.native_database)
-                      if args.native_source is not None else None)
+            if args.native_binding:
+                native = snapshot_managed_native(args.project, args.tool, args.native_source, args.native_cursor,
+                                                 args.native_database, *args.native_binding)
+            else:
+                native = (snapshot_native(args.tool, args.native_source, args.native_cursor,
+                                          database=args.native_database)
+                          if args.native_source is not None else None)
             print(begin(args.project, args.phase, args.tool, args.leaf_id, task,
                         owner_pid=args.owner_pid, native=native))
         elif args.command == 'finish':

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-10 Codex/Pi 首轮延迟创建日志（未发布）
+
+- Pi 恢复事件兼容当前原生日志目录与旧布局，仍核对精确会话和项目、拒绝目录越界；无 native relay 的旧 Codex 保持原有投递与用量路径。
+- 修复原生 TUI 退出写满 PTY 后阻塞 provider 替换与退出回收：在原有 0.15 秒 TERM 宽限和 3 秒有界回收期间持续读取自有 PTY，保留最终进程组 KILL。新增 256 KB 退出输出的替换/关停回归；真实 Pi 的 401→等待→有效配置→原 ID 成功回合已验收（私有 OpenCode-compatible 配置）。
+- 修复上一轮 readiness 保护导致的新会话首条任务无法发送：Codex 在收到首条消息后才创建日志，runner 却提前等待文件存在。现在等待精确原生 thread binding，允许明确 `thread/start` 的新会话为该路径预留一次首轮请求。
+- Pi 同类问题也已修复：Keeper 自动分配新 ID 时，首次日志尚未创建也能记下该 ID，完成后只接纳该项目、该会话的首轮真实回执；显式/恢复 ID 缺少日志时仍记 unknown。
+- 文件创建后校验主会话 ID、项目与原生用量；已有/恢复会话继续要求日志归属校验。同一路径在失败、并发或崩溃恢复后不能重复取得初始零基线，预算拒绝也不会消耗首次资格。
+- 回归覆盖真实惰性创建时序、日志先于预留创建、错误会话/项目/子代理元数据、重复预留、恢复日志缺失与 Bash 3.2 空数组兼容。真实 Pi worker/repair 的 128/134 和 197/610 token 与账本一致（使用私有 OpenCode-compatible 配置）；默认 Pi provider 和当前连接被拒的 Codex provider 不因此验收。最终 full 由既有 pre-commit 执行，证据见执行计划。
+
 ## 2026-12-09 Codex 首回合原生用量计量（未发布）
 
 - 真实 production-loop 证据显示：loop 早于 TUI/session binding 启动，首个自动请求在无法取得精确 rollout 时已建立 usage 预留，最终只能如实记为 unknown；后续已绑定回合可精确计量。
