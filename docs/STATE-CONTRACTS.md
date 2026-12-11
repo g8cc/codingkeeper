@@ -30,6 +30,8 @@
 
 证据保留由实现核验引用再回收，不直接手动删除共享 blob。默认保留最近 50 份已验收历史；活动、pending 和未验收证据受到保护，journal 不随历史快照回收。单文件内容 blob 上限 16 MiB，快照内容 128 MiB，50,000 路径上限；超限与哈希策略见 [FUEL](FUEL.md)。
 
+Runner 正常退出或处理 TERM/INT/HUP 时，先清理自有子进程，再在 `runner.lock` 内核对完整 owner PID/token，将已有普通 `status.json` 原子写为 `active=false`、`phase=stopped`、`next_run_at=0`，最后释放 owner；已经结束的 `active=false / phase=idle` 保持 idle。保留任务、工具、开始时间、队列及人工 halt 原因；旧 owner 不得覆盖替换实例。缺失、损坏、过大或非普通状态文件不阻塞 owner 回收，也不跟随符号链接写入。SIGKILL 无法执行退出清理，桌面仍以 120 秒心跳过期作为兜底。
+
 ## 全局与外部存储
 
 | 存储 | 说明 | 修改约束 |
@@ -48,7 +50,7 @@
 
 自动回收仅接受本次 probe/review CLI 实际返回的明确 root ID。取得 ID 后立即记录 disposable 进程的 PID/启动代次；进程仍运行、active/retry 指针命中或归属无法确认时不删除。所有登记项目的指针均参与保护，不受 watchdog 三件套、临时根过滤或路径空白限制。
 
-共享清理启用外键级联，附加侧栏库后先取得两边写锁再删除；对原生库中没有会话外键的 `input_history`，以及侧栏没有任务外键的 `task_group_members` / `task_group_admissions`，按同一个明确 ID 在事务内同步删除，保留其他会话与项目级输入历史。旧 schema 可缺少这些派生表，已有表结构损坏则必须失败。任何锁/schema/路径错误回滚并留待重试，不创建缺失数据库。SQLite WAL 下不声称跨文件断电原子提交，durable 请求用于幂等重试与最终对账。请求完成前不删除请求文件。
+共享清理启用外键级联，附加侧栏库后先取得两边写锁再删除；对原生库中没有会话外键的 `input_history` / `session_runtime_presence`，以及侧栏没有任务外键的 `task_group_members` / `task_group_admissions`，按同一个明确 ID 在事务内同步删除，保留其他会话与项目级输入历史。旧 schema 可缺少这些派生表，已有表结构损坏则必须失败。任何锁/schema/路径错误回滚并留待重试，不创建缺失数据库。SQLite WAL 下不声称跨文件断电原子提交，durable 请求用于幂等重试与最终对账。请求完成前不删除请求文件。
 
 旧标题匹配的历史记录和 worker 会话不再自动扫除。若 CLI 在输出可识别 ID 前退出，Keeper 无法证明该行归属，保守保留；需要按排障手册逐项核对，不能恢复宽泛标题 DELETE 来追求“零堆积”。
 

@@ -235,14 +235,44 @@ loop_cleanup() {
     rm -f $LOOP_TMP_FILES 2>/dev/null
     [ -n "${CK_LOCK_TOKEN:-}" ] || return 0
     python3 - "$$" "$CK_LOCK_TOKEN" <<'PYLOCK'
-import fcntl, json, os, sys
+import fcntl, json, os, stat, sys, tempfile, time
 state = ".codingkeeper"
+def settle_status():
+    path = os.path.join(state, "status.json")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_size <= 256 * 1024:
+            return
+        value = json.loads(source.read(256 * 1024 + 1))
+    if not isinstance(value, dict):
+        return
+    # An empty queue already published its final idle state. Keep that
+    # outcome while clearing unfinished work/waiting snapshots on exit.
+    phase = "idle" if value.get("phase") == "idle" and value.get("active") is False else "stopped"
+    value.update(active=False, phase=phase, next_run_at=0,
+                 parked=os.path.exists(os.path.join(state, "loop.halt")),
+                 ts=int(time.time()))
+    fd, tmp = tempfile.mkstemp(prefix=".status-", dir=state)
+    try:
+        with os.fdopen(fd, "w") as target:
+            json.dump(value, target, ensure_ascii=False)
+            target.flush(); os.fsync(target.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
 try:
     with os.fdopen(os.open(os.path.join(state, "runner.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with open(os.path.join(state, "runner.owner")) as fh:
             owner = json.load(fh)
         if owner == {"pid": int(sys.argv[1]), "token": sys.argv[2]}:
+            # Settle before releasing ownership; a late old EXIT trap must
+            # never overwrite a replacement runner's live status.
+            try:
+                settle_status()
+            except (OSError, ValueError, TypeError, UnicodeError):
+                pass
             for name in ("loop.pid", "runner.owner"):
                 try: os.unlink(os.path.join(state, name))
                 except FileNotFoundError: pass

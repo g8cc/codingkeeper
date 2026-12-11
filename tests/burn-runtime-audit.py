@@ -136,24 +136,26 @@ headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
         self.assert_stopped()
 
     def test_worker_manual_halt_reaps_group(self):
-        out = self.shell(r'''
+        body = r"""
 CODEXC_HEADLESS_CMD='sleep 45 >/dev/null 2>&1 & echo $! > .codingkeeper/orphan.pid; sleep 45'
-(
-    ready=0
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        if [ -s .codingkeeper/orphan.pid ]; then ready=1; break; fi
-        sleep 0.05
-    done
-    if [ "$ready" = 1 ]; then touch .codingkeeper/loop.halt; exit 0; fi
-    touch .codingkeeper/loop.halt
-    exit 1
-) &
-halt_pid=$!
-headless_turn task .codingkeeper/out; turn_rc=$?
-wait "$halt_pid"; halt_rc=$?
-printf 'rc=%s ready=%s' "$turn_rc" "$halt_rc"
-''')
-        self.assertEqual(out, 'rc=125 ready=0')
+headless_turn task .codingkeeper/out
+printf 'rc=%s' "$?"
+"""
+        process = subprocess.Popen(['/bin/bash', '-c', self.source() + body],
+                                   cwd=self.world, env=self.env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.processes.append(process)
+        # Pause only after the real worker and descendant exist. Startup includes
+        # Python/ledger admission and can exceed one second on a loaded host.
+        marker = self.state / 'orphan.pid'
+        deadline = time.monotonic() + 15
+        while (not marker.exists() or not marker.read_text().strip()) and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(marker.exists() and marker.read_text().strip(), 'worker never started')
+        (self.state / 'loop.halt').touch()
+        out, err = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, 0, out + err)
+        self.assertEqual(out, 'rc=125')
         self.assert_stopped()
 
     def test_killed_runner_cannot_leave_worker_running(self):
@@ -175,6 +177,122 @@ headless_turn task .codingkeeper/out
         self.assert_stopped()
         self.assertEqual(list(self.state.glob('.review-groups.*')), [],
                          'a dead runner must not leave process registrations behind')
+
+    def test_terminated_headless_runner_clears_active_status_before_releasing_owner(self):
+        body = r"""
+CODEXC_HEADLESS_CMD='sleep 45'
+CODEXC_USAGE_ENABLE=0
+register_project() { :; }
+notify() { :; }
+run_runner
+"""
+        process = subprocess.Popen(['/bin/bash', '-c', self.source() + body],
+                                   cwd=self.world, env=self.env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.processes.append(process)
+        deadline = time.monotonic() + 8
+        status = {}
+        while time.monotonic() < deadline:
+            try:
+                status = json.loads((self.state / 'status.json').read_text())
+            except (OSError, ValueError):
+                pass
+            if status.get('active') is True:
+                break
+            self.assertIsNone(process.poll(), 'runner must be active before termination')
+            time.sleep(.05)
+        self.assertTrue(status.get('active'), 'must observe a real active runner')
+        process.terminate()
+        process.communicate(timeout=8)
+        self.assertEqual(process.returncode, 143)
+        final = json.loads((self.state / 'status.json').read_text())
+        self.assertFalse(final['active'], 'an exited runner must not look active for 120 seconds')
+        self.assertEqual(final['phase'], 'stopped')
+        self.assertEqual(final['next_run_at'], 0)
+        self.assertEqual(final['task'], status['task'])
+        self.assertEqual(final['tool'], status['tool'])
+        self.assertFalse((self.state / 'runner.owner').exists())
+        self.assertFalse((self.state / 'loop.pid').exists())
+        self.assertIn('- [ ] task', (self.state / 'queue.md').read_text())
+        self.assertFalse((self.state / 'loop.halt').exists())
+
+    def test_shared_cleanup_settles_both_runner_lanes_and_keeps_halts(self):
+        for lane in ('codexc-loop', 'codexc-headless'):
+            for phase, active, halt in (('work', 1, False), ('waiting_window', 0, False),
+                                        ('waiting_provider', 0, False), ('backoff', 0, False),
+                                        ('parked', 0, True), ('idle', 0, False), ('idle', 1, False)):
+                with self.subTest(lane=lane, phase=phase):
+                    (self.state / 'loop.halt').unlink(missing_ok=True)
+                    if halt:
+                        (self.state / 'loop.halt').write_text('operator reason\n')
+                    self.shell(r"""
+runner_lock_acquire || exit 12
+status_write 'owned original task' codex "$FIXTURE_ACTIVE" 42 "$FIXTURE_PHASE" 9999999999
+loop_cleanup
+""".replace('"$FIXTURE_ACTIVE"', str(active)).replace('"$FIXTURE_PHASE"', phase)
+                               .replace('runner_lock_acquire', 'CK_LANE=' + lane + '\nrunner_lock_acquire', 1))
+                    final = json.loads((self.state / 'status.json').read_text())
+                    self.assertFalse(final['active'])
+                    self.assertEqual(final['phase'], 'idle' if phase == 'idle' and not active else 'stopped')
+                    self.assertEqual(final['next_run_at'], 0)
+                    self.assertEqual(final['task'], 'owned original task')
+                    self.assertEqual(final['started_at'], 42)
+                    self.assertEqual(final['parked'], halt)
+                    if halt:
+                        self.assertEqual((self.state / 'loop.halt').read_text(), 'operator reason\n')
+
+    def test_cleanup_releases_owner_for_invalid_or_nonregular_status(self):
+        path = self.state / 'status.json'
+        outside = self.world / 'outside-status.json'
+        original = '{"active":true,"phase":"work"}\n'
+        outside.write_text(original)
+        for kind in ('missing', 'malformed', 'array', 'oversize', 'symlink', 'fifo'):
+            with self.subTest(kind=kind):
+                path.unlink(missing_ok=True)
+                if kind == 'malformed':
+                    path.write_text('{broken')
+                elif kind == 'array':
+                    path.write_text('[]')
+                elif kind == 'oversize':
+                    path.write_text(' ' * (256 * 1024 + 1))
+                elif kind == 'symlink':
+                    path.symlink_to(outside)
+                elif kind == 'fifo':
+                    os.mkfifo(path)
+                self.shell('runner_lock_acquire || exit 12\nloop_cleanup\n', timeout=5)
+                self.assertFalse((self.state / 'runner.owner').exists())
+                self.assertFalse((self.state / 'loop.pid').exists())
+                self.assertEqual(outside.read_text(), original)
+                if kind == 'missing':
+                    self.assertFalse(path.exists(), 'cleanup must not invent status before the first turn')
+                elif kind == 'symlink':
+                    self.assertTrue(path.is_symlink())
+                elif kind == 'fifo':
+                    self.assertTrue(path.is_fifo())
+                self.assertEqual(list(self.state.glob('.status-*')), [])
+        path.unlink(missing_ok=True)
+
+    def test_cleanup_without_current_owner_cannot_change_status_or_replacement(self):
+        for mode in ('missing', 'replacement'):
+            with self.subTest(mode=mode):
+                self.shell(r"""
+runner_lock_acquire || exit 12
+status_write 'replacement task' pi 1 42 work 0
+if [ 'MODE' = missing ]; then
+    rm .codingkeeper/runner.owner
+else
+    printf '%s\n' '{"pid":1,"token":"replacement"}' > .codingkeeper/runner.owner
+fi
+cp .codingkeeper/status.json .codingkeeper/status.before
+loop_cleanup
+""".replace('MODE', mode))
+                self.assertEqual((self.state / 'status.json').read_bytes(),
+                                 (self.state / 'status.before').read_bytes())
+                if mode == 'replacement':
+                    self.assertEqual(json.loads((self.state / 'runner.owner').read_text()),
+                                     {'pid': 1, 'token': 'replacement'})
+                    (self.state / 'runner.owner').unlink()
+                (self.state / 'loop.pid').unlink(missing_ok=True)
 
     def test_owner_crash_preserves_live_sibling_registration(self):
         directory = self.state / '.review-groups.shared'

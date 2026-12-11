@@ -224,6 +224,7 @@ def purge(request, path):
             conn.execute('BEGIN IMMEDIATE')
             for schema, table, column in (
                     ('main', 'input_history', 'session_id'),
+                    ('main', 'session_runtime_presence', 'session_id'),
                     ('sidebar', 'task_group_members', 'task_id'),
                     ('sidebar', 'task_group_admissions', 'task_id')):
                 delete_optional_rows(conn, schema, table, column, request['id'])

@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -507,6 +508,57 @@ run_driver audit
         self.assertEqual(len(self.trace('feeds')), 1)
         self.assertIn('- [ ] task', (self.state / 'queue.md').read_text())
         self.assertFalse((self.state / 'journal').exists())
+
+    def test_terminated_tui_driver_clears_status_and_preserves_unaccepted_task(self):
+        path = ROOT / 'codexc-loop'
+        source = path.read_text().rsplit('# ---- dispatch', 1)[0]
+        body = r"""
+notify() { :; }
+register_project() { :; }
+tmux() { return 0; }
+pane_alive() { return 0; }
+pane_idle() { return 0; }
+find_rollout() { printf '%s' "$PWD/.codingkeeper/rollout.jsonl"; }
+feed_msg() { printf '%s\n' "$2" >> .codingkeeper/feeds; }
+run_driver audit
+"""
+        process = subprocess.Popen(['/bin/bash', '-c', source + '\n' + body, str(path)],
+                                   cwd=self.world, env=self.env | {
+                                       'CODEXC_BANNER': '1', 'CODEXC_USAGE_ENABLE': '0',
+                                       'CODEXC_LOOP_POLL': '1'},
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            before = {}
+            while time.monotonic() < deadline:
+                try:
+                    before = json.loads((self.state / 'status.json').read_text())
+                except (OSError, ValueError):
+                    pass
+                if before.get('active') is True:
+                    break
+                self.assertIsNone(process.poll(), 'driver must reach an active task')
+                time.sleep(.05)
+            self.assertTrue(before.get('active'), 'observe an actual TUI driver feed')
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=8)
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            final = json.loads((self.state / 'status.json').read_text())
+            self.assertFalse(final['active'])
+            self.assertEqual(final['phase'], 'stopped')
+            self.assertEqual(final['task'], before['task'])
+            self.assertFalse((self.state / 'runner.owner').exists())
+            self.assertFalse((self.state / 'loop.pid').exists())
+            self.assertIn('- [ ] task', (self.state / 'queue.md').read_text())
+            self.assertFalse((self.state / 'loop.halt').exists())
+            self.assertFalse((self.state / 'journal').exists())
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate(timeout=5)
 
     def test_real_gate_exit_codes_do_not_impersonate_controller_signals(self):
         for exit_code, expected in ((0, 0), (42, 42), (125, 1), (126, 1)):

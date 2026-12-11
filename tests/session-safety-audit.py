@@ -137,6 +137,43 @@ class SessionSafetyAudit(unittest.TestCase):
         with connect(self.db) as db:
             self.assertEqual(set(db.execute('SELECT id FROM input_history')), {('other',), ('project',)})
 
+    def test_cleanup_removes_all_runtime_presence_owners_for_exact_session(self):
+        self.add('sess_owned', children=True)
+        self.add('sess_other')
+        with connect(self.db) as db:
+            # Native desktop runtimes have a composite key and no session FK.
+            db.execute('CREATE TABLE session_runtime_presence '
+                       '(session_id TEXT, owner_id TEXT, process_id INTEGER, PRIMARY KEY(session_id, owner_id))')
+            db.executemany('INSERT INTO session_runtime_presence VALUES (?,?,?)', (
+                ('sess_owned', 'desktop', 123), ('sess_owned', 'second-owner', 456),
+                ('sess_other', 'desktop', 123)))
+        result = self.review_cleanup({'sessionId': 'sess_owned'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other'}))
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT * FROM session_runtime_presence').fetchall(),
+                             [('sess_other', 'desktop', 123)])
+
+    def test_runtime_presence_schema_error_rolls_back_both_stores_and_can_retry(self):
+        self.add('sess_owned', children=True)
+        with connect(self.db) as db:
+            db.execute('CREATE TABLE session_runtime_presence (owner_id TEXT)')
+            db.execute('INSERT INTO session_runtime_presence VALUES (?)', ('desktop',))
+        result = self.review_cleanup({'sessionId': 'sess_owned'})
+        self.assertIn('cleanup', result.stderr.lower())
+        self.assertEqual(self.ids(), ({'sess_owned'}, {'sess_owned'}))
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM message').fetchone()[0], 1)
+            db.execute('ALTER TABLE session_runtime_presence ADD COLUMN session_id TEXT')
+            db.execute('UPDATE session_runtime_presence SET session_id=?', ('sess_owned',))
+        self.assertTrue(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+        result = self.sweep()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), (set(), set()))
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM session_runtime_presence').fetchone()[0], 0)
+        self.assertFalse(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+
     def test_cleanup_removes_sidebar_memberships_and_admission_for_exact_task(self):
         self.add('sess_owned')
         self.add('sess_other')
@@ -275,6 +312,9 @@ run_now
 
     def test_review_cleanup_preserves_active_id_until_pointer_removed(self):
         self.add('sess_live', '你是独立研究员', children=True)
+        with connect(self.db) as db:
+            db.execute('CREATE TABLE session_runtime_presence (session_id TEXT, owner_id TEXT)')
+            db.execute('INSERT INTO session_runtime_presence VALUES (?,?)', ('sess_live', 'desktop'))
         state = self.project / '.codingkeeper'
         state.mkdir()
         (state / 'zcode-session-id.retry').write_text('sess_live\n')
@@ -282,10 +322,14 @@ run_now
         result = self.review_cleanup({'sessionId': 'sess_live'})
         self.assertEqual(self.ids(), before)
         self.assertIn('active/retry', result.stderr)
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM session_runtime_presence').fetchone()[0], 1)
         (state / 'zcode-session-id.retry').unlink()
         result = self.sweep()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ids(), (set(), set()))
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM session_runtime_presence').fetchone()[0], 0)
 
     def test_missing_sidebar_is_not_created_and_request_remains_retryable(self):
         self.add('sess_missing')

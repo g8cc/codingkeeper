@@ -521,7 +521,8 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
     def test_validation_status_fixture_tolerates_slow_git_probes(self):
         # This matrix tests stage state, not a source inventory. Real Git
         # acceptance and mutation rejection belong to runner-boundaries.
-        # Keep the ordinary 15-second shell budget under known Git latency.
+        # Bound this deliberately slowed fixture separately: process startup
+        # and the real runner exit cleanup also contribute to wall time.
         binaries = self.world / 'bin'
         binaries.mkdir()
         wrapper = binaries / 'git'
@@ -534,7 +535,7 @@ turn_status .codingkeeper/rollout.jsonl .codingkeeper/actual
         real_git = shutil.which('git')
         self.assertIsNotNone(real_git)
         state, actual = self.paused_validation(
-            'review', 'manual', PATH=str(binaries) + os.pathsep + os.environ['PATH'],
+            'review', 'manual', timeout=30, PATH=str(binaries) + os.pathsep + os.environ['PATH'],
             AUDIT_REAL_GIT=real_git, AUDIT_GIT_CALLS=str(calls))
         self.assert_validation_resumed(state, actual, 'review')
         probes = calls.read_text().splitlines()

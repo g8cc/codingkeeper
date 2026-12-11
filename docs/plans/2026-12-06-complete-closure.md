@@ -14,11 +14,11 @@
 
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
-| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 2026-12-11 自建真实 ZCode 对话并精确删除，发现并修复无外键的输入历史、侧栏分组成员/入组派生记录残留；三条新增回归旧版全失败，修复后 session-safety 22/22。真实自有 ID 的会话、消息、用量和输入历史均清零，active 指针保护通过。CLI 未生成该会话的侧栏行；锁屏中无法完成同一 GUI 删除复验，仍保留此边界。dsh 没有现成物理删除路径，不新增并发不安全的清库器 |
+| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 2026-12-11 自建真实 ZCode 对话并精确删除，发现并修复无外键的输入历史、侧栏分组成员/入组派生记录残留；三条新增回归旧版全失败，修复后先完成 session-safety 22/22，再由真实桌面补验发现并修复运行登记残留，增至 24/24。真实自有 ID 的会话、消息、用量、输入历史与运行登记均清零，active 指针保护通过。CLI 未生成前次会话的侧栏行，本轮已由 cua-driver 直接在 ZCode 桌面创建新的真实双库侧栏 task，精确删除主记录、全部派生物和侧栏后，其他 ID 均保留；同一侧栏补验结果单列于本轮 `desktop-report.json`，不把零行检查当 GUI 成功。dsh 没有现成物理删除路径，不新增并发不安全的清库器 |
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
 | G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；ZCode 当前结构化回执的传递/解析已补齐，真实 production headless worker 的 15972/127 tokens、1 request 与原生 turn_usage 完全一致，费用仍 unknown；dsh 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 按用户确认的本地范围完成：版本化自包含制品、隔离 HOME 安装/升级/回滚及状态保留已有证据。正式签名与公开发布暂不做，不再作为本次卡点；桌面与 launchd 的实际安装态独立核对 |
-| G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 2026-12-11 已直接操作正式安装面板：桌面定向点击后 22→540 点展开，随后观察到 22 点收起；截图与 AX 均有证据。实际暂停列表和收起计数 Codex 3/ZCode 15 可读。窗口枚举漏掉 layer 25、窗口定向点击未落地属于自动化路径限制，桌面点击可用。后续系统锁屏导致全部窗口/桌面捕获失败，等待/暂停受控切换及 runner 退出刷新仍待同一 GUI 复验 |
+| G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 2026-12-11 已直接操作正式安装面板：桌面定向点击后 22→540 点展开，随后观察到 22 点收起；截图与 AX 均有证据。实际暂停列表和收起计数 Codex 3/ZCode 15 可读。窗口枚举漏掉 layer 25、窗口定向点击未落地属于自动化路径限制，桌面点击可用。解锁后真实 runner 的等待新增 headless 待处理 1、暂停后时间提示消失均已观察；TERM 退出遗留 active=true 已复现并修复，真实运行后状态立即 stopped。随后已在同一正式安装面板观察到运行 headless 1，TERM 后运行项消失（83.19 秒、早于 120 秒过期兜底）；等待、暂停与退出刷新均有真实截图。自有项目已清理，其余登记原样保留 |
 | G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；2026-12-11 隔离 KeyDrop 一次性探针也在 55 秒超时、未取得会话 ID；默认 Pi hub 仍未通过。|
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
@@ -28,7 +28,7 @@
 ## 当前执行顺序
 
 1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。桌面解锁后补同一侧栏验证，不要求用户提供 session ID。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
-2. G05：已取得正式安装 App 的展开/收起证据；系统解锁后继续受控等待/暂停计数及真实 runner 退出刷新，只操作自有项目。
+2. G05：正式安装 App 的展开/收起、受控等待/暂停计数及真实 runner 退出刷新已有证据；保留 SIGKILL 的 120 秒过期兜底边界。
 3. G02/G03/G06：Claude/default Pi hub 的模型可用性按用户决定先搁置；已验证的私有 Pi provider 保留成功证据。ZCode 本轮发现的真实用量缺口已修复并核对原生账本，不归为模型问题。
 4. G07：真实模型受控长任务、暂停、实际原生工具执行中强杀恢复及 180 秒 idle 已通过，按报告时长保留边界，不追加无上限 endurance。
 5. G04/G10：仅本地使用，不签名/公开发布；冻结本批源码、完整提交门禁、原子同步必要 helper 并复核安装态。
@@ -395,3 +395,25 @@
 - G05 使用 cua-driver 直接操作当前安装的 CodingKeeper PID 6911 / layer 25 窗口 7580。窗口枚举漏掉该层、窗口输入无变化，桌面定向点击实际展开 22→540 点，后续观察到收起 22 点；截图、AX 和实际暂停列表已保存，收起计数为 Codex 待处理 3、ZCode 待处理 15。随后系统锁屏，IORegistry 明确 `IOConsoleLocked=true` / `CGSSessionScreenIsLocked=true`，而辅助功能/录屏权限为 true；窗口与桌面捕获均失败。受控等待/暂停及退出刷新因此尚未验证。测试登记的唯一自有项目已加锁原子移除，未动真实项目 halt/queue。
 - G07 使用真实 production runner、真实 ZCode 模型及工具完成受控生命周期验收。第一轮仅在 wrapper 启动后强杀，不足以证明原生 worker 活动；第二轮明确等待 native tool_usage 的 Bash/running 后才 SIGKILL。135 秒活动样本全部 active、最大心跳年龄 26.82 秒，ck pause 1.61 秒停止；强杀后无 worker/registry 残留；同一个 native session 恢复完成两项 product.txt 提交，2 receipt/2 journal；180 秒 idle、36 样本、文件数 97→97、RSS 3004→3088 KB、无 stale 状态，最终锁/active leaf/自有进程清理通过。证据 `/private/tmp/ck-g07-real-model-20261211-tndfefpc/report.json` 与资源 CSV。独立审查使用确定性生命周期夹具，G08 另有真实模型审查；不是通宵 endurance。SIGKILL 后原生数据库保留一个 running 工具事件是 CLI 的历史状态，不代表存活进程，恢复成功与进程核对独立证明。
 - 本轮临时 provider 配置已删除，没有修改用户 provider 配置；证据仅保留自有会话及脱敏元数据。Claude/default Pi hub 先搁置，签名/正式发布不属于本轮目标。源码变更须由本批完整 pre-commit full 验收后提交，离线结果不代替仍受锁屏影响的 GUI 项。
+
+### 2026-12-11：解锁后补 G05 动态状态，修复退出快照残留
+
+- 前一批 `9c15cbc` 已由真实 pre-commit full 提交，64 个检查齐全、无失败；隔离 HOME 下两项部署检查跳过，随后真实 HOME `watchdog-deploy` 32/32、无跳过。26 个不同 runtime 文件（清单含 27 条）、3 个 LaunchAgent 参数一致；仅原子同步三个 ZCode/usage helper，未重启已有 runner 或重载 launchd。证据 `/private/tmp/ck-local-closure-20261211-3lem2cpu/current-status.json`。
+- 系统解锁后，已正式读取菜单栏当前截图/AX。自有 Git 项目 `ck-g05-owned-mvyq9pi8` 由真实 production headless runner 生成 `waiting_window`，面板收起时新增 headless 待处理 1 并显示“等待21:00”，展开 AX 同时包含该项目和等待原因；随后执行真实 `ck pause`，runner 退出并释放 owner，收起待处理数仍为 1、等待时间提示消失。受控 worker 仅本地 sleep，无模型调用，未修改真实项目暂停或队列。
+- 后续系统再次锁屏（IOConsoleLocked/CGSSessionScreenIsLocked 均 true），桌面及窗口捕获失败，ZCode 的 AX 动作也因窗口无法解析被拒绝；未将这些动作计为通过。ZCode 4.2.0 已启动并读取真实任务列表，尚未创建新的桌面测试会话。受控项目在清理前保留在自有证据目录。
+- 真实 runner TERM 检查发现 `runner.owner` 已清除但 `status.json` 仍为 active=true；共享 `loop_cleanup` 原先只清进程和 owner，面板需等 120 秒才刷新。新增回归先证明旧实现失败，再在完整 owner 锁内、释放 owner 前原子写停止快照，保留任务、tool、队列与 halt。覆盖真实 TUI/headless TERM、等待与暂停、旧 owner、新实例、缺失/损坏/过大状态、符号链接与 FIFO。SIGKILL 仍以心跳过期兜底。
+- 本批完整验收、提交与必要本地同步以本轮证据 `/private/tmp/ck-ui-closure-20261211-mpsk2cr9` 的后续报告为准；同一 GUI 最终动态复验和 G01 侧栏删除没有通过证据前继续保留未完成。
+
+- 修复后定向 burn-runtime 25/25、runner-boundaries 27/27 通过；TUI 回归在保存的 HEAD 源码上先失败。quick 五项执行成功（具体 SKIP 见 report），真实自有 runner 再次 TERM 后立即写 `active=false / phase=stopped / next_run_at=0`，队列 ready=1、halt 未创建，owner 已释放。自有测试项目退出后按 projects.lock 原子移除登记并保留状态证据；完整 pre-commit 在冻结本批源码后执行。
+
+
+### 2026-12-11：真实桌面任务与退出清理完整门禁
+
+- 直接使用 cua-driver 在自建 `g01-sidebar-project` 输入并发送带唯一标记的消息，ZCode 真实侧栏与 CLI 双库均生成同一 `sess_d8ec74f3-faba-4f3c-a2cd-4b97970aba03`，目录与输入内容逐项核验。默认 GLM 返回 `empty_model_response`，不是未发送；继续使用明确自有任务验证精确清理，桌面最终结果记录于 `/private/tmp/ck-ui-closure-20261211-mpsk2cr9/desktop-report.json`，截图集中于该目录 `cua/`。无需用户提供 ID 或代做桌面操作。
+- G05 同一安装面板先显示真实受控 worker 的 headless 运行 1，TERM 后该运行项消失，原有 Codex/ZCode 待处理数保留；截图发生在停止后 83.19 秒，早于 120 秒心跳兜底，不据此宣称 2 秒刷新。仅清理两个明确自建项目；projects.lock 内原子移除登记后与原文件字节完全一致。
+- 首次冻结源码执行真实 pre-commit full，发现空队列 idle 被退出结算覆盖、旧手动暂停夹具过早触发及慢 Git 夹具 wall-time 预算不足；在 24/64 后通过 isolator 正常取消，退出非零、cleanup_complete=true，未提交、未改门禁。日志保留于本轮 `precommit/`。
+- 退出结算保留原有非活动 idle；两条 runner 的 active/waiting/parked 与 inactive/active idle 均有回归。暂停测试等待真实 worker 与后代就绪再发暂停，实测原夹具启动耗时 1.588 秒已超过旧 1 秒；慢 Git 的状态夹具保留真实 leaf 路径和 Git 调用断言，单独采用 30 秒上限。定向 burn-runtime 25/25、空队列 idle 与慢 Git 状态测试全部通过。
+- 最终统一 full 与提交记录以本轮 `precommit-final-result.json` 为准，Swift 工具链与隔离 HOME 的实际 SKIP 分开报告；本地只原子同步变更 helper，不重启现有 runner 或重载 launchd。
+
+- 桌面真实删除再次发现 `session_runtime_presence` 没有 session 外键：CLI 创建路线没有该记录，桌面任务同时有消息、用量、入组派生物和运行登记。原实现实际删除后只剩该运行登记；两条新增回归在旧实现均失败。将该表纳入同一精确 ID 事务，覆盖多 owner、其他会话同 owner 保留、坏 schema 回滚与 durable 重试，并扩展活动 retry 指针保护；修复后 session-safety 24/24。
+- 对同一个明确自建桌面 ID 使用生产 helper 幂等补偿后，主会话及全部 13 个 session_id 子表、侧栏 tasks/分组成员/入组/purge 全部为零；其余会话和侧栏 ID 均保留。没有终止 ZCode 共享后台进程；锁屏期间不假称已看到侧栏消失，最终截图与模型返回边界仍独立记录。此前的第二次 full 因此在 5/64 主动取消，正式 report 为 cancelled/130/cleanup_complete=true，源码冻结期间没有变化，未提交。
