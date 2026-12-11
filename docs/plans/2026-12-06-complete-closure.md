@@ -1,6 +1,6 @@
 # 2026-12-06 全部已识别事项闭环总目标
 
-状态：进行中。用户明确要求设立持续 goal，直到全部已识别事项有实际完成证据。本计划是后续续接入口，不以单项或单轮门禁通过宣布总目标完成。
+状态：进行中。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。仍按本计划记录实际完成证据，不以单项或单轮门禁通过宣布总目标完成。
 
 ## 范围与完成规则
 
@@ -14,24 +14,24 @@
 
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
-| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 源码与隔离回归 19/19；2026-12-08 在隔离 HOME 真实调用清理 helper，验证活动指针/活进程保护、明确 ID 删除、CLI 外键级联和 tasks-index 同步。真实用户界面、dsh 投影/成员关系未验收，整体仍部分完成 |
+| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 2026-12-11 自建真实 ZCode 对话并精确删除，发现并修复无外键的输入历史、侧栏分组成员/入组派生记录残留；三条新增回归旧版全失败，修复后 session-safety 22/22。真实自有 ID 的会话、消息、用量和输入历史均清零，active 指针保护通过。CLI 未生成该会话的侧栏行；锁屏中无法完成同一 GUI 删除复验，仍保留此边界。dsh 没有现成物理删除路径，不新增并发不安全的清库器 |
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
-| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；dsh/ZCode 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
-| G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 已完成本地版本化制品与隔离 HOME 安装/升级/回滚；真实正式 HOME、桌面/launchd 与签名/公开发布不是本地制品验收，分别保留边界 |
-| G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 部分完成；2026-12-09 精确定位 layer 25/window 7580，截图与 AX 可读；25 个登记项目的只读重算与实际面板一致（Codex 运行 1/待处理 2，ZCode 待处理 15）。后台点击未观察到展开，未前台激活；展开/收起、等待状态与退出刷新仍待验收 |
+| G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；ZCode 当前结构化回执的传递/解析已补齐，真实 production headless worker 的 15972/127 tokens、1 request 与原生 turn_usage 完全一致，费用仍 unknown；dsh 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
+| G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 按用户确认的本地范围完成：版本化自包含制品、隔离 HOME 安装/升级/回滚及状态保留已有证据。正式签名与公开发布暂不做，不再作为本次卡点；桌面与 launchd 的实际安装态独立核对 |
+| G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 2026-12-11 已直接操作正式安装面板：桌面定向点击后 22→540 点展开，随后观察到 22 点收起；截图与 AX 均有证据。实际暂停列表和收起计数 Codex 3/ZCode 15 可读。窗口枚举漏掉 layer 25、窗口定向点击未落地属于自动化路径限制，桌面点击可用。后续系统锁屏导致全部窗口/桌面捕获失败，等待/暂停受控切换及 runner 退出刷新仍待同一 GUI 复验 |
 | G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；2026-12-11 隔离 KeyDrop 一次性探针也在 55 秒超时、未取得会话 ID；默认 Pi hub 仍未通过。|
-| G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 部分完成；修复后 `/private/tmp/ck-g07-isolated-anuxol9g/report.json` 全过：135 秒活动心跳、暂停、SIGKILL 清理/恢复、180 秒 idle 与最终无进程/登记残留。使用真实 runner 和本地确定性 worker/reviewer；真实模型长时运行仍未验收 |
+| G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 当前源码已提交并通过 64/64 full（唯一保留为隔离 HOME watchdog-deploy 的 2 个安装态 SKIP），真实 HOME watchdog-deploy 32/32、26 runtime helpers 和 3 个 LaunchAgent 参数匹配；未重载 launchd/已有 runner。后续文档变更仍需重新跑 docs 套件和提交门禁。|
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 前批源码已提交并通过 64/64 full，真实 HOME watchdog-deploy 32/32、26 runtime helpers 和 3 个 LaunchAgent 参数匹配。本批会话清理/用量修复由真实 pre-commit 执行完整 full 后提交，报告以私有 evidence root 的 precommit 记录为准；仅原子同步必要 helpers，长驻 launchd/已有 runner 不重载。隔离 HOME 安装态 SKIP 仍需与真实 HOME 补验分开记录。|
 
 ## 当前执行顺序
 
-1. G01：取得一个明确 disposable 的 dsh session ID，并在 dsh 写入者已退出/可证明静止时，以当前真实存储和同一侧栏用户视图验证删除；在复现具体缺陷前不恢复已撤回的清理 helper 草案。
-2. G05：在桌面可安全前台操作或提供可寻址菜单栏状态的环境，完成正式 App 展开/收起、等待/暂停计数及 runner 退出刷新验收。
-3. G02/G03/G06：仅在受控真实调用能拿到原生 assistant 完成/session/usage 回执时继续 Claude；默认 Pi hub 也须有效可用，避免重复无产出的长超时。
-4. G07：用已验证且有调用上限的真实 provider 执行生产 runner 长时任务并采集资源曲线；离线确定性 worker soak 继续作为独立通过证据。
-5. G04/G10：确认正式签名身份、发布目标与公开范围后再做签名/发布；源码冻结后跑 full 并复核实装。保留所有外部/人工验收边界。
+1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。桌面解锁后补同一侧栏验证，不要求用户提供 session ID。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
+2. G05：已取得正式安装 App 的展开/收起证据；系统解锁后继续受控等待/暂停计数及真实 runner 退出刷新，只操作自有项目。
+3. G02/G03/G06：Claude/default Pi hub 的模型可用性按用户决定先搁置；已验证的私有 Pi provider 保留成功证据。ZCode 本轮发现的真实用量缺口已修复并核对原生账本，不归为模型问题。
+4. G07：真实模型受控长任务、暂停、实际原生工具执行中强杀恢复及 180 秒 idle 已通过，按报告时长保留边界，不追加无上限 endurance。
+5. G04/G10：仅本地使用，不签名/公开发布；冻结本批源码、完整提交门禁、原子同步必要 helper 并复核安装态。
 
 ## 进度与剩余事实
 
@@ -383,3 +383,15 @@
 - G05 只读复核：已安装菜单栏进程仍在运行，但后台 launch 返回 `window_ready=false`、无窗口；`list_windows` 仍为空，桌面捕获失败。没有前台激活、点击或打断其他桌面任务，因此用户视图没有新通过证据。
 - G01 未添加 dsh 删除产品能力：现有审查过的未发布草案已明确撤回，原因是没有复现既有错误路径，且跨多个 dsh JSON store 与投影目录存在 live-writer 并发一致性风险。已知隔离 dsh headless 回合只留下 session projection record，并没有 `workspace.json`/实际 workspace 成员关系可用于验证全链删除；未指定任何真实 disposable ID，也未改用户存储。需要有可删除目标与 dsh 写入静止条件后，才可从同一 UI 做端到端验收。
 - 今日新增无产品源码改动。G02/G03/G06 的 Claude 与默认 Pi provider 回合仍未通过；G04 的正式签名/公开发布需明确发布目标与签名身份；G07 真实模型长时资源曲线未取证。G01、G05、G07、G04 仍是总目标未闭环的主要出口；full 全绿不能替代这些实机/外部条件。
+
+
+### 2026-12-11：按用户本地范围自建真实会话、操作 GUI 并补真实模型验收
+
+- 用户已明确允许自行创建测试 session、操作本地桌面/浏览器；Claude 若仅模型受限可以先放，G04 正式发布暂不做。此前将 disposable ID、一般桌面访问和签名范围作为等待用户输入的事项不再成立。本轮先核对真实 cwd/origin、保留工作区及真实项目暂停状态。
+- G01 在自有临时目录创建真实 ZCode 会话，使用授权 KeyDrop 条目完成一轮轻量响应。CLI 返回明确 ID、原生 directory 与自有项目一致；添加该自有 ID 的 active 指针时 helper 非零退出并保留所有数据，移除后仅对同一个真实 ID 调用既有清理入口。首轮发现 helper 返回成功但无外键 `input_history` 残留一行；相邻真实 schema 检查还发现侧栏 `task_group_members` / `task_group_admissions` 没有 tasks 外键。
+- 修复在原双库事务/写锁内按明确 ID 同步删除这三类派生行，旧 schema 缺表兼容，已有表损坏则回滚所有删除并保留 durable retry。新增三条回归均先在旧实现失败，修复后 session-safety 22/22。再次用原生输出中的同一个自有 ID 调用修复 helper，会话、消息/part、session_entry、用量、输入历史及三种侧栏记录计数全为零；未删除其他会话。证据根 `/private/tmp/ck-local-closure-20261211-3lem2cpu` 的 `g01-deletion-before-fix.json`、`g01-deletion.json` 和 before/after 回归日志。
+- 真实 CLI `--surface desktop` 没有生成该新会话的侧栏 task 行，不能把零行当作 GUI 删除成功。当前 dsh 原生 workspace 路线提供 archive/unarchive，保留历史/成员属于归档语义；未发现既有物理删除入口，没有恢复此前撤回的跨 JSON store 清库器。G01 的同一 GUI/完整 dsh 物理删除出口仍明确未验收。
+- G03 真实 ZCode 最终回执已包含 camelCase provider usage，但 worker 只返回 response，账本也把 result 当 Claude 解析，造成有回执仍 unknown。新增回归先失败后修复：worker 只转发来源与三个计数字段，数值类型异常不回显原内容；worker/review 共用的账本解析识别 `source=provider` 和 `modelRequestCount`，费用没有回执继续 unknown。真实 production `headless_turn` 自动 admission/settlement 与原生 turn_usage 均为 15972 input、127 output、1 request；真实响应、单一账本行和无 pending reservation 均通过。证据 `/private/tmp/ck-g03-real-usage-20261211-vg_72iap/report.json`，无手动记账。
+- G05 使用 cua-driver 直接操作当前安装的 CodingKeeper PID 6911 / layer 25 窗口 7580。窗口枚举漏掉该层、窗口输入无变化，桌面定向点击实际展开 22→540 点，后续观察到收起 22 点；截图、AX 和实际暂停列表已保存，收起计数为 Codex 待处理 3、ZCode 待处理 15。随后系统锁屏，IORegistry 明确 `IOConsoleLocked=true` / `CGSSessionScreenIsLocked=true`，而辅助功能/录屏权限为 true；窗口与桌面捕获均失败。受控等待/暂停及退出刷新因此尚未验证。测试登记的唯一自有项目已加锁原子移除，未动真实项目 halt/queue。
+- G07 使用真实 production runner、真实 ZCode 模型及工具完成受控生命周期验收。第一轮仅在 wrapper 启动后强杀，不足以证明原生 worker 活动；第二轮明确等待 native tool_usage 的 Bash/running 后才 SIGKILL。135 秒活动样本全部 active、最大心跳年龄 26.82 秒，ck pause 1.61 秒停止；强杀后无 worker/registry 残留；同一个 native session 恢复完成两项 product.txt 提交，2 receipt/2 journal；180 秒 idle、36 样本、文件数 97→97、RSS 3004→3088 KB、无 stale 状态，最终锁/active leaf/自有进程清理通过。证据 `/private/tmp/ck-g07-real-model-20261211-tndfefpc/report.json` 与资源 CSV。独立审查使用确定性生命周期夹具，G08 另有真实模型审查；不是通宵 endurance。SIGKILL 后原生数据库保留一个 running 工具事件是 CLI 的历史状态，不代表存活进程，恢复成功与进程核对独立证明。
+- 本轮临时 provider 配置已删除，没有修改用户 provider 配置；证据仅保留自有会话及脱敏元数据。Claude/default Pi hub 先搁置，签名/正式发布不属于本轮目标。源码变更须由本批完整 pre-commit full 验收后提交，离线结果不代替仍受锁屏影响的 GUI 项。

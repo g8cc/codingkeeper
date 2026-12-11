@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-11 真实会话清理与 ZCode 原生用量（未发布）
+
+- 自建真实会话复现删除成功后输入历史残留：精确清理无外键的输入历史、侧栏分组成员和入组记录，沿用双库写锁与失败重试，保留其他会话及项目级输入。新增旧红新绿回归覆盖派生记录和事务回滚。
+- 接通 ZCode 最终 provider usage 的 token 与请求计数，worker 仅传递必要数值字段，worker/reviewer 共享解析；费用和缺失回执保持 unknown。真实 production headless worker 的账本与原生回执逐项一致。
+- 已直接操作本地安装面板取得展开/收起证据，真实模型受控长任务、暂停、强杀恢复与资源采样通过；锁屏后的侧栏删除、等待计数与退出刷新仍待同一 GUI 验证。Claude 模型问题暂搁置，正式发布按用户决定暂不做。
+
 ## 2026-12-10 KeyDrop 真实 provider 验收边界
 
 - Codex 真实 production loop 的 worker/repair native usage 与自动账本逐项一致；ZCode、Pi（私有 OpenCode-compatible provider）和 dsh 的 provider recovery 均取得原 session ID 连续的真实证据。

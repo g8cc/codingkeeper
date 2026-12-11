@@ -221,6 +221,38 @@ class UsageAudit(unittest.TestCase):
             'input_tokens': None, 'output_tokens': None,
             'cost_micros': None, 'request_count': 1})
 
+    def test_zcode_native_result_uses_provider_tokens_and_model_request_count(self):
+        self.output.write_text(json.dumps({'type': 'result', 'sessionId': 'sess_native',
+            'usage': {'source': 'provider', 'inputTokens': 16286, 'outputTokens': 64,
+                      'modelRequestCount': 3, 'totalTokens': 16350}}) + '\n')
+        self.assertEqual(self.m.parse_usage(self.output), {
+            'input_tokens': 16286, 'output_tokens': 64, 'cost_micros': None, 'request_count': 3})
+        self.write_budget(max_requests=3)
+        token = self.m.begin(self.project, 'review', 'zcode', 'native-leaf')
+        row = self.m.finish(token, self.output, 'success', 0)
+        self.assertEqual((row['input_tokens'], row['output_tokens'], row['request_count']), (16286, 64, 3))
+        with self.assertRaises(self.m.BudgetExceeded):
+            self.m.begin(self.project, 'worker', 'zcode', 'next-leaf')
+
+    def test_existing_snake_case_result_usage_keeps_its_compatible_contract(self):
+        self.output.write_text(json.dumps({'type': 'result', 'sessionId': 'sess_legacy',
+            'usage': {'input_tokens': 8, 'output_tokens': 2}, 'total_cost_usd': 0.000006}) + '\n')
+        self.assertEqual(self.m.parse_usage(self.output), {
+            'input_tokens': 8, 'output_tokens': 2, 'cost_micros': 6, 'request_count': 1})
+
+    def test_zcode_estimated_or_partial_usage_does_not_invent_tokens(self):
+        for usage in ({'source': 'estimated', 'inputTokens': 10, 'outputTokens': 2},
+                      {'source': 'provider', 'inputTokens': 10, 'modelRequestCount': 2}):
+            self.output.write_text(json.dumps({'type': 'result', 'sessionId': 'sess_native',
+                                               'usage': usage}) + '\n')
+            parsed = self.m.parse_usage(self.output)
+            self.assertIsNone(parsed['output_tokens'])
+            self.assertIsNone(parsed['cost_micros'])
+            if usage['source'] == 'estimated':
+                self.assertIsNone(parsed['input_tokens'])
+            else:
+                self.assertEqual((parsed['input_tokens'], parsed['request_count']), (10, 2))
+
     def test_native_provider_usage_records_are_aggregated(self):
         records = [
             # Codex JSONL completion record (one CLI invocation, one aggregate).

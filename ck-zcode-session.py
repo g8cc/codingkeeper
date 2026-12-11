@@ -257,12 +257,12 @@ def capture(path, out, err, resumed, command, disposable=None):
 
 def finish(path, out, resumed):
     output = records(read_output(out))
-    response, sid, root = None, None, resumed
+    response, sid, root, final = None, None, resumed, None
     for record in output:
         if not isinstance(record, dict):
             continue
         if record.get('type') in (None, 'result') and 'response' in record:
-            response = record['response']
+            response, final = record['response'], record
     if not isinstance(response, str) or not response.strip():
         raise ValueError('missing final response')
     if re.fullmatch(NOTICE, response.strip()):
@@ -283,6 +283,18 @@ def finish(path, out, resumed):
     if sid:
         write_session(path, sid)
         Path(str(path) + '.retry').unlink(missing_ok=True)
+    if final and isinstance(final.get('usage'), dict):
+        # Forward only accounting metadata; never propagate other native fields
+        # or credentials into the runner output. The final task result stays last.
+        native = final['usage']
+        usage = {'source': 'provider' if native.get('source') == 'provider' else 'unknown'}
+        for key in ('inputTokens', 'outputTokens', 'modelRequestCount'):
+            if key in native:
+                value = native[key]
+                # Malformed values invalidate accounting without printing their
+                # contents into the runner log; the useful response still ends it.
+                usage[key] = value if type(value) is int or value is None else -1
+        print(json.dumps({'type': 'result', 'sessionId': sid, 'usage': usage}))
     sys.stdout.write(response)
     return 0
 

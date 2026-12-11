@@ -155,6 +155,33 @@ class SessionAudit(unittest.TestCase):
         args = self.args()
         self.assertEqual(args[args.index('--resume') + 1], SID)
 
+    def test_native_provider_usage_reaches_the_ledger_without_exposing_other_fields(self):
+        import runpy
+        usage = {'source': 'provider', 'inputTokens': 12, 'outputTokens': 3,
+                 'modelRequestCount': 2, 'credential': 'must-not-escape'}
+        result = self.turn([dict(type='result', sessionId=SID, response='TASK_RESULT: DONE', usage=usage)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith('TASK_RESULT: DONE'))
+        self.assertNotIn('must-not-escape', result.stdout)
+        output = self.root / 'worker-output'
+        output.write_text(result.stdout)
+        parse = runpy.run_path(str(REPO / 'ck-usage.py'))['parse_usage']
+        self.assertEqual(parse(output), {'input_tokens': 12, 'output_tokens': 3,
+                                         'cost_micros': None, 'request_count': 2})
+
+    def test_invalid_native_usage_cannot_echo_a_string_credential(self):
+        import runpy
+        result = self.turn([dict(type='result', sessionId=SID, response='TASK_RESULT: DONE',
+            usage={'source': 'provider', 'inputTokens': 'must-not-escape',
+                   'outputTokens': 3, 'modelRequestCount': 2})])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('must-not-escape', result.stdout)
+        output = self.root / 'worker-output'
+        output.write_text(result.stdout)
+        parse = runpy.run_path(str(REPO / 'ck-usage.py'))['parse_usage']
+        with self.assertRaises(ValueError):
+            parse(output)
+
     def test_first_failed_turn_is_resumed_without_claiming_success(self):
         result = self.turn([dict(type='turn.started', sessionId=SID),
                             dict(type='turn.failed', sessionId=SID)], 1, 'ECONNRESET')

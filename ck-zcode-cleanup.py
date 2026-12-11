@@ -190,6 +190,19 @@ def register_disposable(sid, kind, owner_pid=None):
     return request, save_request(request)
 
 
+def delete_optional_rows(conn, schema, table, column, sid):
+    # These native projection/history tables predate their session/task FK.
+    # Older ZCode schemas may omit them, but malformed existing tables must
+    # roll back the entire attached-DB transaction and retain the request.
+    entry = conn.execute('SELECT type FROM ' + schema + '.sqlite_master WHERE name=?',
+                         (table,)).fetchone()
+    if entry is None:
+        return
+    if entry != ('table',):
+        raise ValueError('unexpected cleanup table type: ' + table)
+    conn.execute('DELETE FROM ' + schema + '.' + table + ' WHERE ' + column + '=?', (sid,))
+
+
 def purge(request, path):
     validate_request(request, path)
     if owner_alive(request.get('owner')):
@@ -209,6 +222,11 @@ def purge(request, path):
             # Obtain both write reservations up front. Any schema/lock error rolls
             # back both, rather than deleting the CLI row then swallowing failure.
             conn.execute('BEGIN IMMEDIATE')
+            for schema, table, column in (
+                    ('main', 'input_history', 'session_id'),
+                    ('sidebar', 'task_group_members', 'task_id'),
+                    ('sidebar', 'task_group_admissions', 'task_id')):
+                delete_optional_rows(conn, schema, table, column, request['id'])
             conn.execute('DELETE FROM session WHERE id=?', (request['id'],))
             conn.execute('DELETE FROM sidebar.tasks WHERE task_id=?', (request['id'],))
     path.unlink(missing_ok=True)

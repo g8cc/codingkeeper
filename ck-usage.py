@@ -385,6 +385,16 @@ def provider_usage_event(record):
     if kind == 'turn.completed' and isinstance(record.get('usage'), dict):
         return 'codex', record['usage'], 1
     if kind == 'result' and isinstance(record.get('usage'), dict):
+        if (isinstance(record.get('sessionId'), str) and record['sessionId'].startswith('sess_')
+                and any(key in record['usage'] for key in
+                        ('source', 'inputTokens', 'outputTokens', 'modelRequestCount'))):
+            native = record['usage']
+            # Current ZCode exposes camelCase aggregate provider receipts.
+            # Estimated totals and absent fields stay unknown; this is not USD.
+            usage = ({'input_tokens': native.get('inputTokens'),
+                      'output_tokens': native.get('outputTokens')}
+                     if native.get('source') == 'provider' else {})
+            return 'generic', usage, native.get('modelRequestCount', 1)
         usage = dict(record['usage'])
         if 'total_cost_usd' in record:
             usage['cost_dollars'] = record['total_cost_usd']

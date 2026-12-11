@@ -121,6 +121,61 @@ class SessionSafetyAudit(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0], 0, table)
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
+    def test_cleanup_removes_native_input_history_without_touching_other_inputs(self):
+        self.add('sess_owned', children=True)
+        self.add('sess_other')
+        with connect(self.db) as db:
+            # Native ZCode keeps input_history without a session foreign key.
+            db.execute('CREATE TABLE input_history (id TEXT PRIMARY KEY, session_id TEXT, text TEXT)')
+            db.executemany('INSERT INTO input_history VALUES (?,?,?)', (
+                ('owned', 'sess_owned', 'same prompt'),
+                ('other', 'sess_other', 'same prompt'),
+                ('project', None, 'same prompt')))
+        result = self.review_cleanup({'sessionId': 'sess_owned', 'response': 'BUGS: 0'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other'}))
+        with connect(self.db) as db:
+            self.assertEqual(set(db.execute('SELECT id FROM input_history')), {('other',), ('project',)})
+
+    def test_cleanup_removes_sidebar_memberships_and_admission_for_exact_task(self):
+        self.add('sess_owned')
+        self.add('sess_other')
+        with connect(self.tasks) as db:
+            # Both native projection tables lack a tasks foreign key.
+            for table in ('task_group_members', 'task_group_admissions'):
+                db.execute('CREATE TABLE ' + table + ' (workspace_key TEXT, task_id TEXT)')
+                db.executemany('INSERT INTO ' + table + ' VALUES (?,?)', (
+                    ('one', 'sess_owned'), ('two', 'sess_owned'), ('one', 'sess_other')))
+        result = self.review_cleanup({'sessionId': 'sess_owned', 'response': 'BUGS: 0'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other'}))
+        with connect(self.tasks) as db:
+            for table in ('task_group_members', 'task_group_admissions'):
+                self.assertEqual(list(db.execute('SELECT task_id FROM ' + table)), [('sess_other',)], table)
+
+    def test_derived_schema_error_rolls_back_both_stores_and_remains_retryable(self):
+        self.add('sess_owned', children=True)
+        with connect(self.db) as db:
+            db.execute('CREATE TABLE input_history (id TEXT PRIMARY KEY, session_id TEXT)')
+            db.execute('INSERT INTO input_history VALUES (?,?)', ('owned', 'sess_owned'))
+        with connect(self.tasks) as db:
+            db.execute('CREATE TABLE task_group_members (unexpected TEXT)')
+        result = self.review_cleanup({'sessionId': 'sess_owned', 'response': 'BUGS: 0'})
+        self.assertIn('cleanup', result.stderr.lower())
+        self.assertEqual(self.ids(), ({'sess_owned'}, {'sess_owned'}))
+        with connect(self.db) as db:
+            self.assertEqual(list(db.execute('SELECT id FROM input_history')), [('owned',)])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM message').fetchone()[0], 1)
+        self.assertTrue(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+        with connect(self.tasks) as db:
+            db.execute('ALTER TABLE task_group_members ADD COLUMN task_id TEXT')
+        result = self.sweep()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), (set(), set()))
+        with connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM input_history').fetchone()[0], 0)
+        self.assertFalse(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+
     def test_sidebar_lock_preserves_both_databases_then_retries(self):
         self.add('sess_pending', 'Review the single leaf')
         before = self.ids()
