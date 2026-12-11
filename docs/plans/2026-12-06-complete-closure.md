@@ -1,6 +1,6 @@
 # 2026-12-06 全部已识别事项闭环总目标
 
-状态：进行中。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。仍按本计划记录实际完成证据，不以单项或单轮门禁通过宣布总目标完成。
+状态：进行中。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。2026-12-12 提交 `6089a15` 后，真实 HOME 部署审计、helper 同步和 LaunchAgent 核对已补齐；G01 删除与同一展开侧栏的最终态已有正向证据；当前总目标仍受明确的外部模型边界约束，不能以本轮部署通过宣称全部完成。
 
 ## 范围与完成规则
 
@@ -14,7 +14,7 @@
 
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
-| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | 2026-12-11 自建真实 ZCode 对话并精确删除，发现并修复无外键的输入历史、侧栏分组成员/入组派生记录残留；三条新增回归旧版全失败，修复后先完成 session-safety 22/22，再由真实桌面补验发现并修复运行登记残留，增至 24/24。真实自有 ID 的会话、消息、用量、输入历史与运行登记均清零，active 指针保护通过。CLI 未生成前次会话的侧栏行，本轮已由 cua-driver 直接在 ZCode 桌面创建新的真实双库侧栏 task，精确删除主记录、全部派生物和侧栏后，其他 ID 均保留；同一侧栏补验结果单列于本轮 `desktop-report.json`，不把零行检查当 GUI 成功。dsh 没有现成物理删除路径，不新增并发不安全的清库器 |
+| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | **删除验收已闭环。** 2026-12-11 三条新增回归在旧版全失败；修复后 `session-safety` 24/24。真实自有 ZCode session 精确删除，CLI 主记录、消息/用量/输入历史/运行登记及侧栏派生行清零，活动指针保护与其他 ID 保留通过。桌面创建并发送轻量消息；一个模型回合因余额限制未返回，另一自有 session 经原 ID CLI continuation 收到 assistant marker（不冒称 GUI 原生回复）。随后删除两条自有记录；双库检查零残留，最终同一展开侧栏截图 `cua/129-get_window_state.png` 与 `g01-final-gui-and-double-db.json` 显示自有项目/任务缺席、其他项目仍在。测试项目在侧栏盘点前已是 deleted tombstone，故没有“删除前空项目框”的独立截图；最终可见状态已核验，不构成遗留。dsh 没有现成物理删除路径，不新增并发不安全的清库器。|
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
 | G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；ZCode 当前结构化回执的传递/解析已补齐，真实 production headless worker 的 15972/127 tokens、1 request 与原生 turn_usage 完全一致，费用仍 unknown；dsh 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 按用户确认的本地范围完成：版本化自包含制品、隔离 HOME 安装/升级/回滚及状态保留已有证据。正式签名与公开发布暂不做，不再作为本次卡点；桌面与 launchd 的实际安装态独立核对 |
@@ -23,7 +23,7 @@
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 前批源码已提交并通过 64/64 full，真实 HOME watchdog-deploy 32/32、26 runtime helpers 和 3 个 LaunchAgent 参数匹配。本批会话清理/用量修复由真实 pre-commit 执行完整 full 后提交，报告以私有 evidence root 的 precommit 记录为准；仅原子同步必要 helpers，长驻 launchd/已有 runner 不重载。隔离 HOME 安装态 SKIP 仍需与真实 HOME 补验分开记录。|
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 提交 `6089a15` 的真实 pre-commit 覆盖 64/64、零失败；`watchdog-deploy` 在隔离 HOME 的 2 项 SKIP 单独保留，`keys` 为库存 report。提交后 2026-12-12 真实 HOME `python3 tests/watchdog-deploy-audit.py -v` 为 32/32、无 SKIP；26/26 runtime 文件与仓库一致，3 个已加载 LaunchAgent 的 plist 语义值及加载参数与模板一致。本机 `ck-provider.py`、`ck-review-process.py` 已先备份再原子同步；未重启 watchdog、daily、alive 或已有 runner。完整本机验收见本节 2026-12-12 补记与私有证据索引。|
 
 ## 当前执行顺序
 
@@ -460,3 +460,11 @@
 - 最小受控复现以相同源码和场景连续通过两次（约 9.4/9.8 秒）；`loop-daily` 独立全套在调整前 42 项可复现超时，在调整后 42/42 通过。
 - 仅将 `provider_timeline` 这组测试的外层 subprocess 等待上限从 15 秒调为 30 秒；产品 `CODEXC_TURN_TIMEOUT=10`、虚拟时钟、provider wait 不延长下一任务、队列和 receipt/halt 断言均未改变。该改动不是放宽产品回合预算。
 - 旧红证据保留在 `zcode-rpc-closure-precommit-result.json`（64 项唯一失败 loop-daily）；新绿定向证据为本轮 `loop-daily` 42/42，随后须由新的真实 pre-commit full 重新验证整个冻结源码。
+
+### 2026-12-12：提交后本机部署验收与当前剩余边界
+
+- `6089a15ec7d624225711bc53319a4a18c19e0288` 已由本地真实 pre-commit 提交。`/private/tmp/ck-ui-closure-20261212-final/precommit-result.json` 与 `precommit/harness-terminal.json`：64/64 检查齐全、零失败；状态 `passed_with_skips`，唯一带 SKIP 的套件是隔离 HOME `watchdog-deploy` 的 2 项安装态探针，`keys` 是 report。它们不被记为覆盖；其后真实 HOME 补验单独运行。
+- 更新本地 helper 前，安装副本与已知历史源码哈希完全吻合；旧文件备份在 `/private/tmp/ck-all-closure-20261206-eurti_pr/installed-helper-backup-20261212/`，随后同目录临时文件加 `os.replace` 原子替换。当前 `ck-provider.py` 与 `ck-review-process.py` 安装副本分别与 `6089a15` 源码哈希一致；共核对 26 个 runtime 文件，零缺失、零漂移。
+- `python3 tests/watchdog-deploy-audit.py -v` 在真实 HOME 下 32/32、零失败、零 SKIP；结果日志为 `/private/tmp/ck-all-closure-20261206-eurti_pr/real-home-watchdog-deploy-20261212.log`。3 个已加载 LaunchAgent 的解析后 plist 参数与仓库模板匹配，`launchctl print` 参数亦匹配；观察时 watchdog 为 running，daily/alive 为 loaded、not running（不据此宣称定时任务本次已执行）。未重载服务；心跳采样年龄约 110 秒。摘要证据：`/private/tmp/ck-all-closure-20261206-eurti_pr/real-home-installed-verification-20261212.json`。
+- 01:47 +08:00 的当前桌面复核确认 `IOConsoleLocked=Yes` / `CGSSessionScreenIsLocked=Yes`；CodingKeeper 进程已在运行但没有可寻址窗口，桌面截图失败。没有重启 App、尝试绕过锁屏或发送 GUI 输入。此结果不否定 2026-12-11 已通过的 G05 展开/收起、计数和 runner 退出刷新证据，也不把当前重试算作 GUI 通过。
+- 总目标仍进行中：G02/G03/G06 中 Claude 与默认 Pi hub 的模型可用性按用户决定暂缓，G04 公开发布不在本地范围；G01 删除验收已闭环：最终同一展开侧栏可见自有项目/任务缺席，其他项目仍在；测试项目在盘点前已删除，所以没有独立“删除前空项目框”截图不构成缺口。直接 GUI 收到模型回答仍未验证（一个回合因余额限制失败），但原 ID CLI continuation 已取得 assistant marker，且这不影响删除契约验收。系统当前锁屏只阻止额外 GUI 操作，不撤销既有 G01/G05 证据。其余 G01–G10 状态以本表为准。
