@@ -83,3 +83,10 @@ Codex provider 热刷新另有一条 attempt 边界：每次自有 backend 启�
 远程恢复原 thread 时，relay 不重放仅用于创建 thread 的显式 sandbox/approval 参数；权限由原 thread 保持。原 ID、model/provider/目录选项继续传递，选项值与 `--` 后提示按原文保留；新建 thread 的显式权限参数仍传递给 Codex。
 
 TUI supervisor 的退出回收不使用无限阻塞的 `waitpid`。TERM 的 0.15 秒宽限和 KILL 后最多 3 秒的有界回收期间继续读取自有 PTY，避免原生 CLI 的退出输出写满终端而阻塞退出；保留最终进程组 KILL，超时返回失败；relay/child 清理失败也不能跳过 PTY 关闭、终端/信号恢复和本代 provider 状态回收。只删除身份仍匹配的 event/control，不能清除其他代际状态。
+
+
+### ZCode headless 的模型选择
+
+ZCode 0.18.4 的 `--prompt /model …` 会进入模型回合，不能作为本地配置命令。恢复先在自有、限时限量的原生 app-server 上 `session/resume` 明确 ID，校验返回的项目、会话和 idle 状态，再用 registry 中唯一可用的模型及声明的默认 reasoning 调用 `session/setModel`；携带原生 revision，`persistAsWorkspaceLastUsed=false`。显式 reasoning 必须在原生可选项内，不降级猜测。原生交互回调返回不支持，不授予工具或审批权限，不发送 `session/send`。
+
+成功响应后还需从只读 CLI 数据库核对原 ID 的 `runtime/model_selection`，才发送原任务。协议缺失、错 ID/cwd、忙碌、不可用模型、输出超限、超时和未持久化均保留任务；不能用普通提示回退或新建上下文。配置进程关闭输入后有 0.5 秒排空宽限，最后仅回收本次私有进程组，KILL 后最多等待 3 秒；不重启桌面或共享 daemon。

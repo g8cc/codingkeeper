@@ -519,16 +519,25 @@ import json, os, sqlite3, sys
 from pathlib import Path
 root=Path.cwd(); cfg=Path.home()/'.zcode/v2/provider_config.json'
 data=json.loads(cfg.read_text())
-args=sys.argv[1:]; sid=args[args.index('--resume')+1]
-prompt=args[args.index('--prompt')+1]
-if prompt.startswith('/model '):
-    name,model=prompt.removeprefix('/model ').split('/',1)
-    with sqlite3.connect(os.environ['ZCODE_SESSION_DB']) as conn:
-        conn.execute('UPDATE session_entry SET data=? WHERE session_id=?',
-                     (json.dumps({'modelSelection':{'providerId':name,'modelId':model}}),sid))
-    with (root/'cli-model-switches').open('a') as f: f.write(sid+' '+name+'/'+model+'\n')
-    print(json.dumps({'type':'result','sessionId':sid,'response':'Model switched to '+name+'/'+model+' (high).'}))
+args=sys.argv[1:]
+if 'app-server' in args:
+    for line in sys.stdin:
+        request=json.loads(line);sid=request['params']['sessionId']
+        snapshot={'session':{'sessionId':sid,'status':'idle','workspace':{'workspacePath':str(root)}},
+                  'runtime':{'stateRevision':1},'settings':{'model':{'available':[
+                      {'ref':{'providerId':'q','modelId':'m2'}}]}}}
+        if request['method']=='session/setModel':
+            selected=request['params']['model'];name=selected['providerId'];model=selected['modelId']
+            with sqlite3.connect(os.environ['ZCODE_SESSION_DB']) as conn:
+                conn.execute('UPDATE session_entry SET data=? WHERE session_id=?',
+                             (json.dumps({'modelSelection':selected}),sid))
+            with (root/'cli-model-switches').open('a') as f:f.write(sid+' '+name+'/'+model+'\n')
+        else:assert request['method']=='session/resume'
+        print(json.dumps({'id':request['id'],'result':snapshot}),flush=True)
     sys.exit(0)
+sid=args[args.index('--resume')+1]
+prompt=args[args.index('--prompt')+1]
+assert not prompt.startswith('/model '), 'headless slash prompts can reach the model'
 with sqlite3.connect(os.environ['ZCODE_SESSION_DB']) as conn:
     selected=json.loads(conn.execute('SELECT data FROM session_entry WHERE session_id=?',(sid,)).fetchone()[0])['modelSelection']
 entry=next(rule['config'] for rule in data['config']['providerConfigRules']['providerRules']

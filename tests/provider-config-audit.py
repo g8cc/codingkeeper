@@ -416,37 +416,133 @@ class ProviderTests(unittest.TestCase):
         os.environ['CODEXC_ZCODE_MODEL_SELECTION']=json.dumps({'providerId':'new','modelId':'m'})
         return db_path
 
-    def test_zcode_native_local_switch_must_persist_the_original_session_selection(self):
-        db_path=self.zcode_selection_db()
-        old_cwd=os.getcwd()
-        self.addCleanup(os.chdir,old_cwd)
-        os.chdir(self.project)
-        def switch(command, **kwargs):
-            self.assertEqual(command[command.index('--prompt')+1],'/model new/m')
-            self.assertEqual(command[command.index('--resume')+1],'sess_test')
-            with closing(sqlite3.connect(db_path)) as db:
+    def zcode_rpc_fixture(self):
+        db_path = self.zcode_selection_db()
+        binary = self.home / 'rpc-bin'
+        binary.mkdir()
+        (binary/'python3').symlink_to(sys.executable)
+        fake = self.write('rpc-bin/node', '#!' + sys.executable + '\n' + r"""
+import json, os, sqlite3, sys, time, subprocess
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(os.environ['HOME'])
+mode = os.environ.get('FAKE_RPC_MODE', '')
+with (root/'rpc-launches').open('a') as out: out.write(json.dumps(args)+'\n')
+if 'app-server' not in args:
+    prompt = args[args.index('--prompt')+1]
+    sid = args[args.index('--resume')+1]
+    path = root/('unexpected-model-prompts' if prompt.startswith('/model ') else 'task-calls')
+    with path.open('a') as out: out.write(json.dumps({'sid':sid,'prompt':prompt})+'\n')
+    print(json.dumps({'type':'turn.started','sessionId':sid}))
+    print(json.dumps({'type':'result','sessionId':sid,'response':'TASK_RESULT: DONE'}))
+    sys.exit(0)
+if mode == 'hang':
+    child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+    (root/'rpc-child.pid').write_text(str(child.pid))
+    time.sleep(60)
+if mode == 'huge':
+    sys.stdout.buffer.write(b'x' * 5000000); sys.stdout.buffer.flush(); time.sleep(60)
+for raw in sys.stdin:
+    request = json.loads(raw)
+    if 'method' not in request:
+        if request.get('id') == 'prefs':
+            assert request.get('error', {}).get('code') == -32601
+            print(json.dumps({'id':1,'result':snapshot}), flush=True)
+        continue
+    with (root/'rpc-calls').open('a') as out: out.write(json.dumps(request)+'\n')
+    sid = request['params']['sessionId']
+    snapshot = {'session':{'status':'busy' if mode == 'busy' else 'idle',
+                           'sessionId': 'sess_other' if mode == 'wrong_session' else sid,
+                           'workspace':{'workspacePath': '/wrong' if mode == 'wrong_cwd' else str(Path.cwd())}},
+                'runtime':{'stateRevision':3},
+                'settings':{'model':{'available':[{'ref':{'providerId':'new','modelId':'m'},
+                     'reasoning':{'levels':[{'value':'disabled'},{'value':'enabled'}], 'defaultLevel':'enabled'},
+                     **({'disabledReason':'unavailable'} if mode == 'disabled' else {})}]}}}
+    if request['method'] == 'session/resume':
+        if mode == 'unavailable': snapshot['settings']['model']['available'] = []
+        print(json.dumps({'id':'prefs','method':'session/requestRuntimePreferences',
+                          'params':{'sessionId':sid,'scope':'runtime-materialization'}}), flush=True)
+    elif request['method'] == 'session/setModel':
+        assert request['params']['persistAsWorkspaceLastUsed'] is False
+        assert request['params']['expectedRevision'] == 3
+        selection = request['params']['model']
+        assert selection == {'providerId':'new','modelId':'m','options':{'reasoningLevel':'enabled'}}
+        if mode == 'error':
+            print(json.dumps({'id':request['id'],'error':{'code':-32601,'message':'unsupported'}}), flush=True)
+            continue
+        if mode != 'no_persist':
+            with sqlite3.connect(os.environ['ZCODE_SESSION_DB']) as db:
                 db.execute('UPDATE session_entry SET data=?,time_updated=2',
-                    (json.dumps({'modelSelection':{'providerId':'new','modelId':'m'}}),))
-                db.commit()
-            kwargs['stdout'].write(json.dumps({'type':'result','sessionId':'sess_test','response':'Model switched to new/m (high).'}).encode())
-            return subprocess.CompletedProcess(command,0)
-        with patch.object(provider.subprocess,'run',side_effect=switch) as command:
-            provider.prepare_zcode_session('sess_test','/tmp/zcode.cjs','yolo')
-            self.assertEqual(command.call_count,1)
-            # No repeated command when the durable session already uses it.
-            provider.prepare_zcode_session('sess_test','/tmp/zcode.cjs','yolo')
-            self.assertEqual(command.call_count,1)
-
-    def test_zcode_claimed_model_switch_without_persistence_is_rejected(self):
-        self.zcode_selection_db()
-        old_cwd=os.getcwd()
-        self.addCleanup(os.chdir,old_cwd)
+                           (json.dumps({'modelSelection':selection}),))
+        print(json.dumps({'id':request['id'],'result':snapshot}), flush=True)
+    else:
+        raise AssertionError('unexpected native method: '+request['method'])
+""")
+        fake.chmod(0o700)
+        os.environ['PATH'] = str(binary) + os.pathsep + os.defpath
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
         os.chdir(self.project)
-        def switch(command, **kwargs):
-            kwargs['stdout'].write(json.dumps({'type':'result','sessionId':'sess_test','response':'Model switched to new/m (high).'}).encode())
-            return subprocess.CompletedProcess(command,0)
-        with patch.object(provider.subprocess,'run',side_effect=switch):
-            with self.assertRaises(ValueError):provider.prepare_zcode_session('sess_test','/tmp/zcode.cjs','yolo')
+        return db_path
+
+    def test_zcode_rpc_switch_never_submits_slash_prompt_and_uses_native_default(self):
+        db_path = self.zcode_rpc_fixture()
+        provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
+        calls = [json.loads(line) for line in (self.home/'rpc-calls').read_text().splitlines()]
+        self.assertEqual([row['method'] for row in calls], ['session/resume','session/setModel'])
+        with closing(sqlite3.connect(db_path)) as db:
+            selected = json.loads(db.execute('SELECT data FROM session_entry').fetchone()[0])
+        self.assertEqual(selected['modelSelection'], {'providerId':'new','modelId':'m','options':{'reasoningLevel':'enabled'}})
+        provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+        self.assertEqual(len((self.home/'rpc-launches').read_text().splitlines()), 1)
+
+    def test_zcode_rpc_refusals_preserve_old_selection_and_never_submit_task(self):
+        db_path = self.zcode_rpc_fixture()
+        for mode in ('wrong_session','wrong_cwd','busy','unavailable','disabled','error','no_persist'):
+            with self.subTest(mode=mode):
+                os.environ['FAKE_RPC_MODE'] = mode
+                with self.assertRaises(ValueError):
+                    provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+                self.assertFalse((self.home/'unexpected-model-prompts').exists())
+                with closing(sqlite3.connect(db_path)) as db:
+                    selected = json.loads(db.execute('SELECT data FROM session_entry').fetchone()[0])
+                self.assertEqual(selected['modelSelection'], {'providerId':'old','modelId':'m'})
+
+    def test_zcode_rpc_refuses_invalid_explicit_effort_without_sending_a_turn(self):
+        self.zcode_rpc_fixture()
+        os.environ['CODEXC_ZCODE_MODEL_SELECTION'] = json.dumps({'providerId':'new','modelId':'m',
+                                                               'options':{'reasoningLevel':'xhigh'}})
+        with self.assertRaises(ValueError):
+            provider.prepare_zcode_session('sess_test','/tmp/zcode.cjs','yolo')
+        calls = [json.loads(line) for line in (self.home/'rpc-calls').read_text().splitlines()]
+        self.assertEqual([row['method'] for row in calls], ['session/resume'])
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
+
+    def test_zcode_rpc_invalid_options_fail_before_native_launch(self):
+        self.zcode_rpc_fixture()
+        for options in ({'reasoningLevel':'a'*65}, {'reasoningLevel':None},
+                        {'reasoningLevel':'high value'}, {'unknown':'x'*10000}):
+            with self.subTest(options=list(options)):
+                os.environ['CODEXC_ZCODE_MODEL_SELECTION'] = json.dumps({
+                    'providerId':'new','modelId':'m','options':options})
+                with self.assertRaises(ValueError):
+                    provider.prepare_zcode_session('sess_test','/tmp/zcode.cjs','yolo')
+        self.assertFalse((self.home/'rpc-launches').exists())
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
+
+    def test_zcode_rpc_time_output_and_child_cleanup_are_bounded(self):
+        self.zcode_rpc_fixture()
+        for mode in ('hang','huge'):
+            with self.subTest(mode=mode):
+                os.environ['FAKE_RPC_MODE'] = mode
+                with self.assertRaises(ValueError):
+                    provider._zcode_model_rpc('sess_test','/tmp/zcode.cjs','yolo',
+                                              {'providerId':'new','modelId':'m'},timeout=5)
+        pid = (self.home/'rpc-child.pid').read_text()
+        result = subprocess.run(['/bin/ps','-p',pid,'-o','stat='],capture_output=True,text=True,timeout=3)
+        self.assertTrue(not result.stdout.strip() or result.stdout.strip().startswith('Z'),result.stdout)
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
 
     def test_zcode_needs_reload_only_for_verified_saved_session_difference(self):
         db_path=self.zcode_selection_db()
@@ -542,49 +638,28 @@ class ProviderTests(unittest.TestCase):
             self.assertIn('CK_ERROR_CLASS: '+expected,result.stdout,error+'\n'+result.stdout+result.stderr)
 
     def test_zcode_worker_switches_model_then_runs_task_on_exact_same_session(self):
-        self.zcode_selection_db()
-        session=self.project/'session-id';session.write_text('sess_test\n')
-        cjs=self.write('zcode.cjs','// fake CLI')
-        binary=self.home/'bin';binary.mkdir()
-        (binary/'python3').symlink_to(sys.executable)
-        fake=self.write('bin/node','#!'+sys.executable+'\n'+'''import json,os,sqlite3,sys
-from pathlib import Path
-args=sys.argv[2:]
-prompt=args[args.index('--prompt')+1]
-sid=args[args.index('--resume')+1]
-with open(os.environ['FAKE_CALLS'],'a') as f:f.write(json.dumps({'sid':sid,'prompt':prompt})+'\\n')
-if prompt.startswith('/model '):
- if os.environ.get('FAKE_SWITCH_FAIL')=='1':
-  response='Unable to switch model'
- else:
-  db=sqlite3.connect(os.environ['ZCODE_SESSION_DB'])
-  db.execute('UPDATE session_entry SET data=?,time_updated=2',(json.dumps({'modelSelection':{'providerId':'new','modelId':'m'}}),))
-  db.commit();db.close()
-  response='Model switched to new/m (high).'
-else:response='TASK_RESULT: DONE'
-print(json.dumps({'type':'result','sessionId':sid,'response':response}))
-''')
-        fake.chmod(0o700)
-        os.environ.update(PATH=str(binary)+os.pathsep+os.defpath,ZCODE_CJS=str(cjs),ZCODE_SESSION_FILE=str(session),
-                          FAKE_CALLS=str(self.home/'calls.jsonl'))
-        result=subprocess.run(['/bin/bash',str(ROOT/'codexc-zcode-worker')],input='original task',text=True,
-                              capture_output=True,cwd=self.project,timeout=10)
+        db_path = self.zcode_rpc_fixture()
+        session = self.project/'session-id';session.write_text('sess_test\n')
+        cjs = self.write('zcode.cjs','// fake CLI')
+        os.environ.update(ZCODE_CJS=str(cjs),ZCODE_SESSION_FILE=str(session))
+        result = subprocess.run(['/bin/bash',str(ROOT/'codexc-zcode-worker')],input='original task',text=True,
+                                capture_output=True,cwd=self.project,timeout=10)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('TASK_RESULT: DONE',result.stdout)
-        calls=[json.loads(line) for line in (self.home/'calls.jsonl').read_text().splitlines()]
-        self.assertEqual(calls,[{'sid':'sess_test','prompt':'/model new/m'},{'sid':'sess_test','prompt':'original task'}])
+        calls = [json.loads(line) for line in (self.home/'task-calls').read_text().splitlines()]
+        self.assertEqual(calls,[{'sid':'sess_test','prompt':'original task'}])
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
         self.assertEqual(session.read_text(),'sess_test\n')
-        # A failed native switch must never feed the original task to the old provider.
-        with closing(sqlite3.connect(os.environ['ZCODE_SESSION_DB'])) as db:
-            db.execute('UPDATE session_entry SET data=?',(json.dumps({'modelSelection':{'providerId':'old','modelId':'m'}}),))
-            db.commit()
-        (self.home/'calls.jsonl').write_text('')
-        os.environ['FAKE_SWITCH_FAIL']='1'
-        result=subprocess.run(['/bin/bash',str(ROOT/'codexc-zcode-worker')],input='must stay queued',text=True,
-                              capture_output=True,cwd=self.project,timeout=10)
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute('UPDATE session_entry SET data=?',
+                       (json.dumps({'modelSelection':{'providerId':'old','modelId':'m'}}),));db.commit()
+        (self.home/'task-calls').unlink()
+        os.environ['FAKE_RPC_MODE'] = 'error'
+        result = subprocess.run(['/bin/bash',str(ROOT/'codexc-zcode-worker')],input='must stay queued',text=True,
+                                capture_output=True,cwd=self.project,timeout=10)
         self.assertNotEqual(result.returncode,0)
-        calls=[json.loads(line) for line in (self.home/'calls.jsonl').read_text().splitlines()]
-        self.assertEqual(calls,[{'sid':'sess_test','prompt':'/model new/m'}])
+        self.assertFalse((self.home/'task-calls').exists())
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
         self.assertEqual(session.read_text(),'sess_test\n')
 
 

@@ -41,7 +41,7 @@ args=(--prompt "$task" --cwd "$PWD" --mode "$ZCODE_MODE" --no-color --json --out
 [ -z "$sid" ] || args=(--resume "$sid" "${args[@]}")
 
 # ZCode restores its persisted model on --resume. Apply an explicit new
-# provider default with the CLI's local /model command, then verify the same
+# provider default with the native app-server model API, then verify the same
 # session recorded it before sending the original task.
 if [ -n "$sid" ] && [ -n "${CODEXC_ZCODE_MODEL_SELECTION:-}" ]; then
     python3 "$WORKER_DIR/ck-provider.py" prepare-zcode "$sid" "$ZCODE_CJS" "$ZCODE_MODE" || {

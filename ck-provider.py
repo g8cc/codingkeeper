@@ -356,8 +356,8 @@ def _zcode(cwd, argv, env):
     if not isinstance(model, str) or not model:
         raise ValueError('invalid ZCode model')
     # The current ZCode CLI has no --model flag and restores a resumed session's
-    # selection. Its worker uses this non-secret value for a local /model
-    # command before the task; a configured default alone does not switch it.
+    # selection. Its worker applies this non-secret value through the local
+    # app-server model API before the task; a default alone does not switch it.
     if env.get('CODEXC_PROVIDER_RELOADING') == '1':
         env['CODEXC_ZCODE_MODEL_SELECTION'] = json.dumps({'providerId': name, 'modelId': model,
                                                         **({'options': choice['options']} if isinstance(choice, dict) and choice.get('options') else {})}, separators=(',', ':'))
@@ -870,52 +870,159 @@ def needs_reload(tool, cwd=None):
     return current is not None and not _zcode_matches(current, choice)
 
 
-def prepare_zcode_session(sid, cjs, mode):
-    """Apply a new default through ZCode's native local command, then verify it.
+def _zcode_model_rpc(sid, cjs, mode, choice, timeout=45):
+    """Use only local native methods; a headless /model prompt can call the model."""
+    command = ['node', cjs, 'app-server', '--cwd', os.getcwd(), '--mode', mode,
+               '--surface', 'desktop', '--no-color']
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=_zcode_helper().cli_environment(cjs),
+                               start_new_session=True)
+    deadline = time.monotonic() + timeout
+    buffer = b''
+    sizes = {'stdout': 0, 'stderr': 0}
+    client_requests = 0
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
+            selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
 
-    A resumed CLI deliberately ignores configuredDefaultModelSelection. The
-    /model command updates runtime/model_selection without a model request.
-    Read-only DB verification prevents a failed command from silently running
-    the task on the old provider. Only the native CLI persists the selection.
-    """
+            def write(record):
+                process.stdin.write((json.dumps(record, separators=(',', ':')) + '\n').encode())
+                process.stdin.flush()
+
+            def rpc(number, method, params):
+                nonlocal buffer, client_requests
+                write({'id': number, 'method': method, 'params': params})
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise ValueError('ZCode local model configuration timed out')
+                    while b'\n' in buffer:
+                        raw, buffer = buffer.split(b'\n', 1)
+                        if not raw.strip():
+                            continue
+                        record = json.loads(raw)
+                        if not isinstance(record, dict):
+                            raise ValueError('invalid ZCode local model response')
+                        if 'method' in record:
+                            if 'id' in record:
+                                client_requests += 1
+                                identity = record['id']
+                                if (client_requests > 8 or type(identity) not in (str, int)
+                                        or len(str(identity)) > 128):
+                                    raise ValueError('unbounded ZCode client requests')
+                                # Explicitly decline UI callbacks, tools and approvals. Native
+                                # runtime preferences have a documented compatibility fallback.
+                                write({'id': identity, 'error': {'code': -32601,
+                                       'message': 'Keeper model configuration has no interactive client'}})
+                            continue
+                        if type(record.get('id')) is not int or record['id'] != number:
+                            raise ValueError('unexpected ZCode local model response identity')
+                        result = record.get('result')
+                        if 'error' in record or not isinstance(result, dict):
+                            raise ValueError('ZCode local model configuration was rejected')
+                        session = result.get('session', {})
+                        workspace = session.get('workspace', {}) if isinstance(session, dict) else {}
+                        path = workspace.get('workspacePath') if isinstance(workspace, dict) else None
+                        if (not isinstance(session, dict) or session.get('sessionId') != sid
+                                or not isinstance(path, str)
+                                or os.path.realpath(path) != os.path.realpath(os.getcwd())):
+                            raise ValueError('ZCode local model response belongs to another session/project')
+                        return result
+                    if not selector.get_map():
+                        raise ValueError('ZCode local model protocol closed before verification')
+                    for key, _mask in selector.select(min(0.1, max(0, deadline - time.monotonic()))):
+                        data = os.read(key.fileobj.fileno(), 65536)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                            continue
+                        sizes[key.data] += len(data)
+                        if sizes[key.data] > LIMIT:
+                            raise ValueError('ZCode local model configuration output exceeded limit')
+                        if key.data == 'stdout':
+                            buffer += data
+
+            resumed = rpc(1, 'session/resume', {'sessionId': sid})
+            if resumed['session'].get('status') != 'idle':
+                raise ValueError('ZCode session is busy; model configuration deferred')
+            model = dict(choice, options=dict(choice.get('options', {})))
+            available = resumed.get('settings', {}).get('model', {}).get('available', [])
+            candidates = [item for item in available if isinstance(item, dict)
+                          and isinstance(item.get('ref'), dict)
+                          and all(item['ref'].get(key) == choice[key] for key in ('providerId', 'modelId'))]
+            if len(candidates) != 1 or candidates[0].get('disabledReason'):
+                raise ValueError('ZCode selected model is not available in the native registry')
+            reasoning = candidates[0].get('reasoning', {})
+            effort = model['options'].get('reasoningLevel') or reasoning.get('defaultLevel')
+            if effort is not None:
+                levels = reasoning.get('levels', [])
+                if (not isinstance(effort, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', effort)
+                        or effort not in [item.get('value') for item in levels if isinstance(item, dict)]):
+                    raise ValueError('ZCode reasoning selection is not available in the native registry')
+                model['options']['reasoningLevel'] = effort
+            revision = resumed.get('runtime', {}).get('stateRevision')
+            if type(revision) is not int or revision < 0:
+                raise ValueError('ZCode native session revision cannot be verified')
+            rpc(2, 'session/setModel', {'sessionId': sid, 'model': model,
+                'expectedRevision': revision, 'persistAsWorkspaceLastUsed': False})
+            return model
+    finally:
+        # Closing input lets the native app-server release its runtime presence.
+        # Drain only this child's pipes during the bounded shutdown grace.
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        with selectors.DefaultSelector() as drain:
+            for pipe in (process.stdout, process.stderr):
+                drain.register(pipe, selectors.EVENT_READ)
+            until = time.monotonic() + 0.5
+            while process.poll() is None and time.monotonic() < until and drain.get_map():
+                for key, _mask in drain.select(min(0.05, max(0, until - time.monotonic()))):
+                    if not os.read(key.fileobj.fileno(), 65536):
+                        drain.unregister(key.fileobj)
+        # This app-server belongs only to this configuration attempt. Never
+        # stop the user's desktop server or a shared native daemon.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            result = subprocess.run(['ps', '-axo', 'pgid=,stat='], capture_output=True,
+                                    text=True, timeout=3, check=True)
+            if any(len(fields) == 2 and fields[0] == str(process.pid) and not fields[1].startswith('Z')
+                   for fields in (row.split() for row in result.stdout.splitlines())):
+                raise
+        try:
+            process.wait(timeout=3)
+        finally:
+            process.stdout.close()
+            process.stderr.close()
+
+
+def prepare_zcode_session(sid, cjs, mode):
+    """Persist a new native model selection without sending a conversation turn."""
     raw = os.environ.get('CODEXC_ZCODE_MODEL_SELECTION')
     if not raw:
         return
     choice = json.loads(raw)
     if not isinstance(choice, dict) or not re.fullmatch(r'sess_[A-Za-z0-9_-]{1,200}', sid):
         raise ValueError('ZCode recovery selection cannot be verified')
-    if not isinstance(choice.get('options', {}), dict):
+    options = choice.get('options', {})
+    if (not isinstance(options, dict) or set(options) - {'reasoningLevel'}
+            or set(choice) - {'providerId', 'modelId', 'options'}):
         raise ValueError('invalid ZCode recovery options')
+    effort = options.get('reasoningLevel')
+    if 'reasoningLevel' in options and (not isinstance(effort, str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', effort)):
+        raise ValueError('invalid ZCode recovery reasoning selection')
     name, model = choice.get('providerId'), choice.get('modelId')
     if not all(isinstance(value, str) and value and len(value) <= 512 and not re.search(r'[\s\x00-\x1f\x7f]', value)
                for value in (name, model)):
         raise ValueError('ZCode recovery model cannot be verified')
-    def selected():
-        return _zcode_matches(_zcode_current(sid, os.getcwd()), choice)
-
-    if selected():
+    if _zcode_matches(_zcode_current(sid, os.getcwd()), choice):
         return
-    value = name + '/' + model
-    effort = choice.get('options', {}).get('reasoningLevel')
-    if effort:
-        if not isinstance(effort, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', effort):
-            raise ValueError('invalid ZCode reasoning selection')
-        value += '$' + effort
-    helper = _zcode_helper()
-    command = ['node', cjs, '--resume', sid, '--prompt', '/model ' + value,
-               '--cwd', os.getcwd(), '--mode', mode, '--no-color', '--json', '--output-format', 'stream-json']
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        process = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
-                                 env=helper.cli_environment(cjs), timeout=45)
-        if process.returncode or os.fstat(output.fileno()).st_size > LIMIT:
-            raise ValueError('ZCode native model switch failed; task was not sent')
-        output.seek(0)
-        records = helper.records(output.read(LIMIT))
-    final = [item for item in records if isinstance(item, dict) and item.get('type') in (None, 'result') and 'sessionId' in item]
-    if (not final or any(item.get('sessionId') != sid for item in final)
-            or not isinstance(final[-1].get('response'), str)
-            or not final[-1]['response'].startswith('Model switched to ')
-            or not selected()):
+    selected = _zcode_model_rpc(sid, cjs, mode, choice)
+    if not _zcode_matches(_zcode_current(sid, os.getcwd()), selected):
         raise ValueError('ZCode model switch was not persisted to the original session; task was not sent')
 
 

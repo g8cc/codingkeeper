@@ -27,7 +27,7 @@
 
 ## 当前执行顺序
 
-1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。桌面解锁后补同一侧栏验证，不要求用户提供 session ID。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
+1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。首轮同一侧栏“暂无任务”已实际截图；第二个补测会话已取得真实回复并精确删除，当前锁屏后的同一侧栏视觉补验另记。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
 2. G05：正式安装 App 的展开/收起、受控等待/暂停计数及真实 runner 退出刷新已有证据；保留 SIGKILL 的 120 秒过期兜底边界。
 3. G02/G03/G06：Claude/default Pi hub 的模型可用性按用户决定先搁置；已验证的私有 Pi provider 保留成功证据。ZCode 本轮发现的真实用量缺口已修复并核对原生账本，不归为模型问题。
 4. G07：真实模型受控长任务、暂停、实际原生工具执行中强杀恢复及 180 秒 idle 已通过，按报告时长保留边界，不追加无上限 endurance。
@@ -417,3 +417,14 @@
 
 - 桌面真实删除再次发现 `session_runtime_presence` 没有 session 外键：CLI 创建路线没有该记录，桌面任务同时有消息、用量、入组派生物和运行登记。原实现实际删除后只剩该运行登记；两条新增回归在旧实现均失败。将该表纳入同一精确 ID 事务，覆盖多 owner、其他会话同 owner 保留、坏 schema 回滚与 durable 重试，并扩展活动 retry 指针保护；修复后 session-safety 24/24。
 - 对同一个明确自建桌面 ID 使用生产 helper 幂等补偿后，主会话及全部 13 个 session_id 子表、侧栏 tasks/分组成员/入组/purge 全部为零；其余会话和侧栏 ID 均保留。没有终止 ZCode 共享后台进程；锁屏期间不假称已看到侧栏消失，最终截图与模型返回边界仍独立记录。此前的第二次 full 因此在 5/64 主动取消，正式 report 为 cancelled/130/cleanup_complete=true，源码冻结期间没有变化，未提交。
+
+
+### 2026-12-11：桌面补测尾项与 ZCode 0.18.4 模型切换兼容
+
+- 延续同一证据根 `/private/tmp/ck-ui-closure-20261211-mpsk2cr9`。`029005a` 的真实 pre-commit full 64 项齐全、exit 0；Swift 原探针 SKIP 已通过显式 SDK 的源码 typecheck 与 desktop-audit 17 项补验，真实 HOME watchdog-deploy 32/32、26 helper 与三个已加载 LaunchAgent 参数匹配。原 full 的 SKIP 与补验不混写。
+- 首个真实桌面 ID 已精确删除并在同一项目侧栏观察到“暂无任务”（`cua/53-get_window_state`）；G05 的等待、暂停和 TERM 退出刷新都有正式安装 GUI 截图，运行项在 83.19 秒后消失，保留 120 秒 SIGKILL 过期兜底边界。
+- 第二个 GUI 自建会话首轮 deepseek 空响应；cpa/qwen 的真实 GUI 请求等待 134.39 秒后由 GUI 停止，原生状态 interrupted。私有续接诊断发现当前 ZCode 0.18.4 已把 `--prompt /model …` 作为普通消息发给旧模型，前述“校验失败所以未发请求”的判断据原生消息更正；诊断错误保留，不算成功模型回合，也没有发送待恢复的原任务。
+- 对应两项回归在旧实现出现 1 error/6 failures，日志 `zcode-rpc-regression-before.log`。产品改走本地原生 `session/resume` 和 `session/setModel`，验证精确 ID/cwd、idle、registry 模型/reasoning、revision 与持久化结果；原生回调拒绝，协议失败不回退提示命令。新增及相邻回归包含错误目标、busy、模型不可用、未持久化、显式无效选项、输出/超时/子进程回收。
+- 生产 helper 已在同一第二个会话成功切换私有 KeyDrop provider，消息数 19→19；之后 CLI 续接在 18.98 秒返回唯一 marker，原生 completed，input/output tokens 17203/57。路线是“GUI 创建/发送，CLI 续接成功”，不冒称完整 GUI 成功回合。证据 `g01-product-model-reply-report.json`；用户 provider 文件哈希不变，私有凭据已删除。
+- 第二个 ID 通过生产 helper 精确删除，主会话、13 个会话派生表及四个侧栏表归零，其他 ID 全保留、durable 请求清除；`g01-followup-delete-report.json` 与超过 60 秒的 `g01-followup-no-reappearance.json` 核验不重生。当前只读核验系统锁屏，第二次删除后的 GUI 视觉复核和自建空项目侧栏移除仍待当前桌面可交互；不能用数据库零行代替该项。
+- 本批继续由真实 `.githooks/pre-commit` 运行 full；冻结源码、最终提交、补验、原子安装同步和剩余边界统一写 `zcode-rpc-final-acceptance.json`。Claude/default Pi hub 仍按用户决定暂缓，G04 不签名/公开发布。
