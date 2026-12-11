@@ -934,6 +934,9 @@ if step.get('complete'):
                       CODEXC_REQUIRE_GATE='0', CODEXC_ACTIVE_WINDOW='',
                       CODEXC_LOOP_STALL='300', CODEXC_TURN_TIMEOUT='10')
         config.update(environment)
+        # The virtual clock keeps the product's 10-second turn budget deterministic;
+        # this larger wall-clock bound only covers Python/Bash startup under the
+        # full 64-check pre-commit load and is not a product timeout extension.
         self.shell('codexc-loop', r'''
 export AUDIT_DRIVER_PID=$$
 sleep() { :; }
@@ -948,7 +951,7 @@ feed_msg() { printf 'feed\n' >> .codingkeeper/feeds; }
 gate_run() { return 0; }
 review_run() { printf 0; }
 run_driver '%1'
-''', **config)
+''', timeout=30, **config)
         return [json.loads(line) for line in (state / 'observations.jsonl').read_text().splitlines()]
 
     def test_provider_wait_preserves_remaining_turn_budget_across_repeated_pauses(self):

@@ -872,10 +872,20 @@ def needs_reload(tool, cwd=None):
 
 def _zcode_model_rpc(sid, cjs, mode, choice, timeout=45):
     """Use only local native methods; a headless /model prompt can call the model."""
+    # The native app-server creates a Unix socket below TMPDIR. A caller's
+    # isolated or workspace temp path may exceed the platform socket limit.
+    # Scope the short directory and its cleanup to this one owned server.
+    with tempfile.TemporaryDirectory(prefix='ck-zm-', dir='/tmp') as directory:
+        environment = _zcode_helper().cli_environment(cjs)
+        environment['TMPDIR'] = directory
+        return _zcode_model_rpc_process(sid, cjs, mode, choice, timeout, environment)
+
+
+def _zcode_model_rpc_process(sid, cjs, mode, choice, timeout, environment):
     command = ['node', cjs, 'app-server', '--cwd', os.getcwd(), '--mode', mode,
                '--surface', 'desktop', '--no-color']
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=_zcode_helper().cli_environment(cjs),
+                               stderr=subprocess.PIPE, env=environment,
                                start_new_session=True)
     deadline = time.monotonic() + timeout
     buffer = b''

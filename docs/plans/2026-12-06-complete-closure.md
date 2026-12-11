@@ -428,3 +428,35 @@
 - 生产 helper 已在同一第二个会话成功切换私有 KeyDrop provider，消息数 19→19；之后 CLI 续接在 18.98 秒返回唯一 marker，原生 completed，input/output tokens 17203/57。路线是“GUI 创建/发送，CLI 续接成功”，不冒称完整 GUI 成功回合。证据 `g01-product-model-reply-report.json`；用户 provider 文件哈希不变，私有凭据已删除。
 - 第二个 ID 通过生产 helper 精确删除，主会话、13 个会话派生表及四个侧栏表归零，其他 ID 全保留、durable 请求清除；`g01-followup-delete-report.json` 与超过 60 秒的 `g01-followup-no-reappearance.json` 核验不重生。当前只读核验系统锁屏，第二次删除后的 GUI 视觉复核和自建空项目侧栏移除仍待当前桌面可交互；不能用数据库零行代替该项。
 - 本批继续由真实 `.githooks/pre-commit` 运行 full；冻结源码、最终提交、补验、原子安装同步和剩余边界统一写 `zcode-rpc-final-acceptance.json`。Claude/default Pi hub 仍按用户决定暂缓，G04 不签名/公开发布。
+
+### 2026-12-11：原生模型协议的最终自动恢复与短临时目录
+
+- `77ce91c` 由真实 pre-commit full 提交成功：64 项齐全，62 pass、1 pass_with_skips（隔离 HOME 的 watchdog-deploy 两项）、1 keys report；显式 SDK 的 Swift 检查通过，cleanup_complete=true，冻结源码无漂移。证据 `zcode-rpc-precommit-result.json` 与 `zcode-rpc-precommit/harness-terminal.json`，不将两项 SKIP 改写成通过。
+- 进一步真实自动恢复发现，长隔离 `TMPDIR` 下 ZCode app-server 的原生 socket 报 `listen EINVAL`，在返回 session/resume 前关闭。独立原会话配置可成功，捕获自动恢复的原生 stderr 后确认路径长度根因；错误目标、busy 与 registry 保护继续保留。
+- 两项新增回归在旧代码失败（`zcode-rpc-shorttmp-before.log`）；配置进程改用 `/tmp` 中 0700 的短私有目录，继承 provider 环境但仅对自有子进程覆盖 TMPDIR，成功、拒绝、超时与启动失败均回收。相邻 Codex relay 已采用同样短目录策略，无需重复修改。
+- 最终生产代码真实验收 `/private/tmp/ck-keydrop-zcode-recovery-20261211-final-1g8b5_l9/report.json` 为 pass：一次 loopback 401 后自然 waiting_provider，原子更换有效 provider ID，原 sid `sess_61544b09-6453-4ce1-8e61-fd9836a61987` 自动返回 Cedar Lantern；只有一个原生会话，持久化目录和 provider 正确，没有 `/model` 提示，没有手动 resume/event；自有进程、临时凭据清理，用户配置哈希不变。此为本轮 ZCode G06 的最终自动恢复证据，不以此前单独 CLI 续接代替。
+- 当前 CUA 再次确认 desktop_unlocked=false；第二个已删除 ID 的同侧栏视觉复核、空测试项目侧栏移除仍待桌面可交互。两个 ID 均已删除，不再 resume。Claude/default Pi hub 按用户决定暂缓，G04 不正式发布。
+- 本批最终冻结 full、实际提交和本地安装同步写入 `zcode-rpc-shorttmp-precommit-result.json`、`zcode-rpc-final-acceptance.json`，原 full 和真实 HOME 部署补验分别保留。
+
+### 2026-12-11：最终门禁中的队列夹具超时与子进程清理
+
+- 短临时目录补丁的首次真实 pre-commit 在 prompts 审计中暴露 15 秒墙钟超时及临时目录仍被子进程写入的 teardown 错误；已在 32/64 后只取消自有 isolator，正式报告 `cancelled`/130、cleanup_complete=true，Git 未提交，冻结源码无漂移。证据 `zcode-rpc-shorttmp-precommit-result.json`、`/private/tmp/ck-tests-8vb_u6fq/report.json`；该轮不是完整通过。
+- 受控原产品路径在 4.442 秒完成全部新增任务/燃料断言，未证明存在产品逻辑错误。独立进程树回归稳定复现夹具缺陷：原 subprocess.run 超时只杀父进程，自有子进程仍 alive（`prompts-fixture-cleanup-before.log`）。七个 shell 夹具共用私有进程组与有界回收，超时和正常退出都不留下本组子进程；回归同时核对无关进程存活。原完整队列场景保留业务断言，墙钟上限对齐相邻单任务场景的 30 秒。
+- Swift 通用探针本轮超时 SKIP 如实保留；显式 SDK 的实际源码 typecheck 2.31 秒退出 0，desktop 专项补验 85.08 秒退出 0、无 SKIP。`zcode-rpc-swift-supplement.json` 保存命令、日志和 Swift 源码哈希。
+- 最终冻结门禁与提交使用新路径 `zcode-rpc-final-precommit-result.json`、`zcode-rpc-final-precommit/`，保留前轮取消记录。最终安装核对、真实 HOME 部署审计、GUI 边界和证据总索引仍写 `zcode-rpc-final-acceptance.json`。
+
+
+### 2026-12-11：完整门禁暴露审查进程组提前强杀
+
+- 上一轮最终 pre-commit 已执行 64/64，唯一失败为 review-leaf 的 TERM 退出测试，Git 提交退出 1、本地安装未执行，cleanup_complete=true、冻结源码无漂移；watchdog-deploy 隔离 HOME 两项 SKIP 仍保留。证据 `zcode-rpc-final-precommit-result.json` 与 `zcode-rpc-final-precommit/harness-terminal.json`，不把失败门禁记为通过。
+- 直接重复可复现 Codex/ZCode 在原 50 毫秒期限内来不及退出。新增经真实 launch/cleanup 登记的受控 worker，将 200 毫秒协作清理与忽略 TERM 分开验证；旧 helper 确定因强杀泄漏私有目录（`review-cleanup-grace-valid-before.log`），新 helper 按整组存活最多等待 2 秒再升级 KILL，不扩大进程所有权范围。
+- review-leaf 26/26、相邻 leaf-runtime 40/40 通过，原临时目录回归也改为经过生产清理器；异常组回收、正常/超量输出 orphan、owner 死亡及无关进程保护均保留。
+- 后续真实 pre-commit 使用独立 `zcode-rpc-closure-precommit-result.json` 与 `zcode-rpc-closure-precommit/`，保存本轮失败结果，成功后才同步 `ck-provider.py` 与 `ck-review-process.py` 的本地独立副本，再核对全部 helper 和已加载服务。GUI 使用当下 CUA 快照复核，结论保存在独立证据中。
+
+
+### 2026-12-12：loop-daily 外层夹具墙钟收敛
+
+- 上一轮真实 pre-commit 已完整执行 64/64，唯一失败为 `audit loop-daily`：两任务 provider-wait 场景在测试 `shell()` 的 15 秒墙钟上限触发 `TimeoutExpired`；失败证据为 `/private/tmp/ck-tests-guzs63ud/report.json`，产品虚拟时间线未报告断言失败。
+- 最小受控复现以相同源码和场景连续通过两次（约 9.4/9.8 秒）；`loop-daily` 独立全套在调整前 42 项可复现超时，在调整后 42/42 通过。
+- 仅将 `provider_timeline` 这组测试的外层 subprocess 等待上限从 15 秒调为 30 秒；产品 `CODEXC_TURN_TIMEOUT=10`、虚拟时钟、provider wait 不延长下一任务、队列和 receipt/halt 断言均未改变。该改动不是放宽产品回合预算。
+- 旧红证据保留在 `zcode-rpc-closure-precommit-result.json`（64 项唯一失败 loop-daily）；新绿定向证据为本轮 `loop-daily` 42/42，随后须由新的真实 pre-commit full 重新验证整个冻结源码。

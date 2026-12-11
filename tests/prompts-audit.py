@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -28,6 +29,53 @@ class PromptsAudit(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def runner_fixture(self, args, *, env=None, timeout=30):
+        process = subprocess.Popen(args, cwd=self.world, env=env or self.env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            out, err = process.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(args, process.returncode, out, err)
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                try:
+                    process.wait(timeout=3)
+                finally:
+                    process.stdout.close()
+                    process.stderr.close()
+
+    def test_runner_fixture_timeout_stops_its_child_before_world_cleanup(self):
+        from fixture_processes import live_processes
+        pidfile = self.world / 'fixture-pids'
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'],
+                                     start_new_session=True)
+        child = "import time;time.sleep(60)"
+        script = ("import os,subprocess,sys,time;from pathlib import Path;"
+                  "p=subprocess.Popen([sys.executable,'-c',sys.argv[2]]);"
+                  "Path(sys.argv[1]).write_text(str(os.getpid())+'\\n'+str(p.pid)+'\\n');"
+                  "time.sleep(60)")
+        pids = []
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.runner_fixture([sys.executable, '-c', script, str(pidfile), child], timeout=3)
+            pids = [int(value) for value in pidfile.read_text().splitlines()]
+            self.assertEqual(len(pids), 2)
+            self.assertEqual(live_processes(pids), {})
+            self.assertIsNone(unrelated.poll())
+        finally:
+            if pidfile.exists():
+                for value in pidfile.read_text().splitlines():
+                    try:
+                        os.kill(int(value), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            unrelated.kill()
+            unrelated.wait(timeout=3)
 
     def cli(self, *args, success=True):
         result = subprocess.run([str(ROOT / 'ck'), *args], cwd=self.world,
@@ -163,8 +211,8 @@ run_runner
         env = self.env | {'CODEXC_HEADLESS_CMD': 'true', 'CODEXC_LOOP_IDLE': '1',
                           'CODEXC_AUTO_RESUME': '1', 'CODEXC_REQUIRE_GATE': '0',
                           'CODEXC_PROMPT_IDS': 'correctness,security'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=30)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
+                                env=env, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.world / 'selected').read_text().splitlines(), ['correctness','correctness'])
         self.assertFalse((self.state / 'journal').exists())
@@ -188,8 +236,8 @@ run_driver fake-pane
 '''
         env = self.env | {'CODEXC_TOOL': 'codex', 'CODEXC_LOOP_IDLE': '1', 'CODEXC_REQUIRE_GATE': '0',
                           'CODEXC_PROMPT_IDS': 'correctness,security'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-loop')],
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=30)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-loop')],
+                                env=env, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.world / 'selected').read_text().splitlines(), ['correctness','correctness'])
 
@@ -205,10 +253,10 @@ run_runner
 '''
         env = self.env | {'CODEXC_HEADLESS_CMD': 'true', 'CODEXC_LOOP_IDLE': '1', 'CODEXC_REQUIRE_GATE': '0',
                           'CODEXC_PROMPT_IDS': 'correctness,reliability,security'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
                                 # Twenty real queue/snapshot/status cycles spawn many
                                 # Python helpers; under load they exceed 30 seconds.
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=120)
+                                env=env, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         selected = (self.world / 'selected').read_text().splitlines()
         self.assertEqual(len(selected), 6)
@@ -240,8 +288,8 @@ headless_turn() {
 run_runner
 '''
         env = self.env | {'CODEXC_HEADLESS_CMD': 'true', 'CODEXC_LOOP_IDLE': '1', 'CODEXC_REQUIRE_GATE': '0'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=120)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
+                                env=env, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.world / 'selected').read_text().splitlines(),
                          ['rag-ingestion', 'rag-relevance', 'rag-citations', 'rag-access', 'rag-freshness', 'correctness'])
@@ -270,8 +318,8 @@ run_driver fake-pane
 '''
         env = self.env | {'CODEXC_TOOL': 'codex', 'CODEXC_LOOP_IDLE': '1', 'CODEXC_REQUIRE_GATE': '0',
                           'CODEXC_PROMPT_IDS': 'correctness,reliability,security'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-loop')],
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=180)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-loop')],
+                                env=env, timeout=180)
         self.assertEqual(result.returncode, 0, result.stderr)
         selected = (self.world / 'selected').read_text().splitlines()
         self.assertEqual(len(selected), 6)
@@ -306,9 +354,11 @@ review_run() { : > "$2"; printf 0; }
 sleep() { python3 "$CK_COMMON_DIR/ck-prompts.py" enqueue 'new task' >/dev/null; }
 run_runner
 '''
+        # Queue admission, snapshots, reviews and acceptance launch real helpers.
+        # Use the same 30s bound as adjacent single-task runner scenarios.
         env = self.env | {'CODEXC_LOOP_IDLE': '1', 'CODEXC_REQUIRE_GATE': '0', 'CODEXC_HEADLESS_CMD': 'true'}
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
-                                cwd=self.world, env=env, capture_output=True, text=True, timeout=15)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
+                                env=env, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('- [x] new task', (self.state / 'queue.md').read_text())
         self.assertFalse((self.state / 'burn-exhausted.json').exists())
@@ -321,8 +371,8 @@ BURN_PROMPT='Prove restart recovery is idempotent under the recorded failure'
 CODEXC_REVIEW_CMD='cat > captured; printf "BUGS: 0\n"'
 review_run '(idle improvement)' .codingkeeper/review
 '''
-        result = subprocess.run(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
-                                cwd=self.world, env=self.env, capture_output=True, text=True, timeout=10)
+        result = self.runner_fixture(['/bin/bash', '-c', source + body, str(ROOT / 'codexc-headless')],
+                                env=self.env, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '0')
         self.assertIn('restart recovery is idempotent', (self.world / 'captured').read_text())

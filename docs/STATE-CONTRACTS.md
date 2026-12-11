@@ -54,6 +54,8 @@ Runner 正常退出或处理 TERM/INT/HUP 时，先清理自有子进程，再�
 
 旧标题匹配的历史记录和 worker 会话不再自动扫除。若 CLI 在输出可识别 ID 前退出，Keeper 无法证明该行归属，保守保留；需要按排障手册逐项核对，不能恢复宽泛标题 DELETE 来追求“零堆积”。
 
+审查进程组清理由私有 token/PGID/启动代次登记限定范围。TERM 后按整个组而非仅 supervisor 是否存活等待，最多给予 2 秒以完成 usage 结算和私有临时目录清理；超时才 KILL 剩余组员。已退出 supervisor 的后代仍属于原登记组，无关组不受影响。
+
 ## 故障恢复顺序
 
 1. 停止新的投喂，保存 status、halt、journal、pending、相关日志及 Git 状态；确认实际运行的是源码还是安装副本。
@@ -90,3 +92,5 @@ TUI supervisor 的退出回收不使用无限阻塞的 `waitpid`。TERM 的 0.15
 ZCode 0.18.4 的 `--prompt /model …` 会进入模型回合，不能作为本地配置命令。恢复先在自有、限时限量的原生 app-server 上 `session/resume` 明确 ID，校验返回的项目、会话和 idle 状态，再用 registry 中唯一可用的模型及声明的默认 reasoning 调用 `session/setModel`；携带原生 revision，`persistAsWorkspaceLastUsed=false`。显式 reasoning 必须在原生可选项内，不降级猜测。原生交互回调返回不支持，不授予工具或审批权限，不发送 `session/send`。
 
 成功响应后还需从只读 CLI 数据库核对原 ID 的 `runtime/model_selection`，才发送原任务。协议缺失、错 ID/cwd、忙碌、不可用模型、输出超限、超时和未持久化均保留任务；不能用普通提示回退或新建上下文。配置进程关闭输入后有 0.5 秒排空宽限，最后仅回收本次私有进程组，KILL 后最多等待 3 秒；不重启桌面或共享 daemon。
+
+原生 app-server 会在 `TMPDIR` 创建 Unix socket；配置进程使用 `/tmp` 下权限 0700 的自有短目录，避免继承过长路径而在恢复前退出。该覆盖只传给本次进程，不改调用者环境或用户配置；成功、协议拒绝、超时和启动失败均清理私有目录及 socket。

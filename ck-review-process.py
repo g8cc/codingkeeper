@@ -12,6 +12,9 @@ import time
 import traceback
 
 
+TERM_GRACE_SECONDS = 2.0
+
+
 def birth(pid):
     """Identify a still-live leader across PID reuse, without inspecting argv."""
     statfile = Path('/proc') / str(pid) / 'stat'
@@ -56,8 +59,16 @@ def cleanup(directory, token, selected):
             pass  # Its orphan children remain in the explicitly owned group.
         try:
             os.killpg(pgid, signal.SIGTERM)
-            time.sleep(.05)
-            os.killpg(pgid, signal.SIGKILL)
+            # The adapter still has usage-ledger and TemporaryDirectory cleanup
+            # after TERM. Wait for the whole owned group, including descendants
+            # whose supervisor already exited, before escalating to KILL.
+            deadline = time.monotonic() + TERM_GRACE_SECONDS
+            while live_group(pgid):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.killpg(pgid, signal.SIGKILL)
+                    break
+                time.sleep(min(.02, remaining))
         except ProcessLookupError:
             pass
         except PermissionError:

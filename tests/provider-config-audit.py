@@ -436,6 +436,14 @@ if 'app-server' not in args:
     print(json.dumps({'type':'turn.started','sessionId':sid}))
     print(json.dumps({'type':'result','sessionId':sid,'response':'TASK_RESULT: DONE'}))
     sys.exit(0)
+if mode.startswith('socket_'):
+    import socket, stat
+    directory = Path(os.environ['TMPDIR'])
+    (root/'rpc-tempdir').write_text(str(directory))
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(directory/'znr-00000000-0000-0000-0000-000000000000.sock'))
+    mode = mode.removeprefix('socket_')
 if mode == 'hang':
     child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
     (root/'rpc-child.pid').write_text(str(child.pid))
@@ -497,6 +505,38 @@ for raw in sys.stdin:
         provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
         self.assertEqual(len((self.home/'rpc-launches').read_text().splitlines()), 1)
 
+    def test_zcode_rpc_long_inherited_tmpdir_uses_private_short_socket_directory(self):
+        self.zcode_rpc_fixture()
+        directory = self.home / ('long-parent-' + 'x' * 110)
+        directory.mkdir(mode=0o700)
+        sentinel = directory / 'keep'
+        sentinel.write_text('caller-owned')
+        os.environ.update(TMPDIR=str(directory), FAKE_RPC_MODE='socket_success')
+        provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+        actual = Path((self.home/'rpc-tempdir').read_text())
+        self.assertNotEqual(actual, directory)
+        self.assertFalse(actual.exists())
+        self.assertEqual(sentinel.read_text(), 'caller-owned')
+        self.assertEqual(os.environ['TMPDIR'], str(directory))
+        self.assertFalse((self.home/'unexpected-model-prompts').exists())
+
+    def test_zcode_rpc_private_socket_directory_is_removed_after_rejection_or_launch_error(self):
+        self.zcode_rpc_fixture()
+        os.environ.update(TMPDIR=str(self.home), FAKE_RPC_MODE='socket_error')
+        with self.assertRaises(ValueError):
+            provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+        actual = Path((self.home/'rpc-tempdir').read_text())
+        self.assertFalse(actual.exists())
+        launches = []
+        def unavailable(*args, **kwargs):
+            launches.append(Path(kwargs['env']['TMPDIR']))
+            raise OSError('local native executable unavailable')
+        with patch.object(provider.subprocess, 'Popen', side_effect=unavailable):
+            with self.assertRaises(OSError):
+                provider.prepare_zcode_session('sess_test', '/tmp/zcode.cjs', 'yolo')
+        self.assertEqual(len(launches), 1)
+        self.assertFalse(launches[0].exists())
+
     def test_zcode_rpc_refusals_preserve_old_selection_and_never_submit_task(self):
         db_path = self.zcode_rpc_fixture()
         for mode in ('wrong_session','wrong_cwd','busy','unavailable','disabled','error','no_persist'):
@@ -533,12 +573,13 @@ for raw in sys.stdin:
 
     def test_zcode_rpc_time_output_and_child_cleanup_are_bounded(self):
         self.zcode_rpc_fixture()
-        for mode in ('hang','huge'):
+        for mode in ('socket_hang','huge'):
             with self.subTest(mode=mode):
                 os.environ['FAKE_RPC_MODE'] = mode
                 with self.assertRaises(ValueError):
                     provider._zcode_model_rpc('sess_test','/tmp/zcode.cjs','yolo',
                                               {'providerId':'new','modelId':'m'},timeout=5)
+        self.assertFalse(Path((self.home/'rpc-tempdir').read_text()).exists())
         pid = (self.home/'rpc-child.pid').read_text()
         result = subprocess.run(['/bin/ps','-p',pid,'-o','stat='],capture_output=True,text=True,timeout=3)
         self.assertTrue(not result.stdout.strip() or result.stdout.strip().startswith('Z'),result.stdout)

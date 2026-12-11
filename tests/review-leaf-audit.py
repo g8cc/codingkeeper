@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(os.environ.get('CK_AUDIT_SOURCE', Path(__file__).resolve().parent.parent))
 ADAPTER = ROOT / 'codexc-review-leaf'
+PROCESS_HELPER = ROOT / 'ck-review-process.py'
 LIMIT = 16 * 1024 * 1024
 FAKE = r'''#!/usr/bin/env python3
 import json, os
@@ -260,15 +261,92 @@ class ReviewLeafAudit(unittest.TestCase):
                 args = call['argv']
                 self.assertEqual(args[args.index('--sandbox') + 1], 'read-only')
 
+    def exercise_owned_group_cleanup(self, ignores_term):
+        groups = self.root / 'owned-groups'
+        groups.mkdir()
+        ready = self.root / 'cleanup-ready'
+        finished = self.root / 'cleanup-finished'
+        token = 'private-review-cleanup-audit'
+        worker = r"""
+import json, signal, sys, tempfile, time
+from pathlib import Path
+root, ready, finished = map(Path, sys.argv[1:4])
+ignores_term = sys.argv[4] == '1'
+def terminate(*unused):
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if ignores_term else terminate)
+try:
+    with tempfile.TemporaryDirectory(prefix='codexc-review-', dir=root) as temporary:
+        try:
+            ready.write_text(json.dumps({'pid': __import__('os').getpid(), 'temporary': temporary}))
+            while True:
+                time.sleep(1)
+        finally:
+            # Cleanup may need disk I/O or a usage-ledger lock after TERM. It must
+            # have a bounded opportunity to finish before group KILL escalation.
+            time.sleep(0.2)
+except SystemExit:
+    finished.write_text('cleaned')
+"""
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                     start_new_session=True)
+        process = subprocess.Popen([sys.executable, str(PROCESS_HELPER), 'launch',
+                                    str(groups), token, sys.executable, '-c', worker,
+                                    str(self.root), str(ready), str(finished),
+                                    '1' if ignores_term else '0'],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=self.env)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), 'owned worker must install its TERM handler first')
+            child = json.loads(ready.read_text())
+            started = time.monotonic()
+            result = subprocess.run([sys.executable, str(PROCESS_HELPER), 'cleanup',
+                                     str(groups), token, str(process.pid)],
+                                    capture_output=True, text=True, env=self.env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLess(time.monotonic() - started, 8, 'uncooperative groups must remain bounded')
+            process.communicate(timeout=3)
+            self.assertEqual(list(groups.glob('*.json')), [])
+            self.assertIsNone(unrelated.poll(), 'cleanup must leave unrelated process groups alive')
+            if ignores_term:
+                self.assertFalse(finished.exists(), 'the TERM-ignoring worker requires KILL')
+                status = subprocess.run(['ps', '-o', 'stat=', '-p', str(child['pid'])],
+                                        capture_output=True, text=True, timeout=3).stdout.strip()
+                self.assertTrue(not status or status.startswith('Z'), status)
+            else:
+                self.assertFalse(Path(child['temporary']).exists(), 'private review output leaked')
+                self.assertTrue(finished.exists(), 'group KILL interrupted cooperative cleanup')
+        finally:
+            for owned in (process, unrelated):
+                try:
+                    os.killpg(owned.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                owned.communicate(timeout=3)
+
+    def test_owned_group_allows_delayed_private_cleanup(self):
+        self.exercise_owned_group_cleanup(False)
+
+    def test_owned_group_escalates_ignored_term_and_preserves_unrelated_group(self):
+        self.exercise_owned_group_cleanup(True)
+
     def test_sigterm_removes_private_cli_tempdir(self):
         for lane in ('codex', 'zcode'):
             with self.subTest(lane=lane):
                 marker = self.root / ('blocked-' + lane)
                 env = dict(self.env, AUDIT_BLOCK_FILE=str(marker), AUDIT_RC='0', AUDIT_WRITE_FINAL='0')
-                process = subprocess.Popen([sys.executable, str(ADAPTER), '--lane', lane],
+                groups = self.root / ('review-groups-' + lane)
+                groups.mkdir()
+                token = 'private-review-tempdir-audit'
+                process = subprocess.Popen([sys.executable, str(PROCESS_HELPER), 'launch',
+                                            str(groups), token, sys.executable,
+                                            str(ADAPTER), '--lane', lane],
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True, cwd=self.root,
-                                           env=env, start_new_session=True)
+                                           env=env)
                 try:
                     process.stdin.write('Review exact leaf')
                     process.stdin.close()
@@ -277,14 +355,12 @@ class ReviewLeafAudit(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertTrue(marker.exists(), 'fake CLI must be inside run_cli temporary directory')
                     self.assertEqual(len(list(self.root.glob('codexc-review-*'))), 1)
-                    os.killpg(process.pid, signal.SIGTERM)
-                    deadline = time.monotonic() + 0.05  # ck-review-process escalation grace
-                    while process.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.002)
-                    if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=5)
-                        self.fail('review adapter did not unwind within the owned-group TERM grace')
+                    result = subprocess.run([sys.executable, str(PROCESS_HELPER), 'cleanup',
+                                             str(groups), token, str(process.pid)],
+                                            capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    process.wait(timeout=3)
+                    self.assertEqual(list(groups.glob('*.json')), [])
                     self.assertEqual(list(self.root.glob('codexc-review-*')), [],
                                      'SIGTERM must unwind TemporaryDirectory cleanup before group escalation')
                 finally:
