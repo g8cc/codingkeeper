@@ -476,3 +476,11 @@
 - 纠正此前对 G01 的原因归属：`desktop-report.json` 的 `initial_model_outcome` 明确是 `empty_model_response`；后续同 ID CLI 回复成功有单独报告。最终侧栏截图中其他项目的余额提示不能作为自有测试回合失败原因。G01 删除契约与 G05 安装交互的通过结果保持不变，完整 GUI 成功回复仍未验证。
 - 09:40 +08:00 复查系统已解锁。通过 cua-driver 后台启动当时未运行的 ZCode，窗口可截图但多次仍停在启动页，AX 中没有聊天内容；本轮没有发送输入或创建自有 session。补验前后 CLI/侧栏数量为 314→314、146→146，原有 ID 全部保留，provider 配置哈希不变，CUA 生命周期已结束。报告及截图：`/private/tmp/ck-ui-native-reply-20261212-dj211ljy/report.json` 与 `cua/006-get_window_state.png`。此为额外回复路径的实际未通过证据，不归因于模型余额，也不撤销先前 GUI 删除和计数验收。
 - 最终本机证据索引：`/private/tmp/ck-all-closure-20261206-eurti_pr/final-acceptance-index-20261212.json`。分别记录源码提交、后续文档门禁、真实 HOME 32/32、26 个 runtime 文件/3 个已加载服务、G01/G05 正向证据与外部暂缓项；保留早先红灯报告，不覆盖失败历史。最后一次文档提交的实际退出码、冻结文件哈希和可保留日志随真实 hook 结果写入索引，不以计划替代通过证据。
+
+### 2026-12-12：补齐新建任务空草稿的派生清理
+
+- 继续桌面补验时，首次“新建任务”点击在用户的 `knowledge_base` 项目中留下了一个仅侧栏存在的空草稿 ID `sess_ea0b2fb9-71ec-4ad6-bc25-c3a7751da29b`；没有发送输入、没有 CLI `session` 行，也没有活动进程。按先看用户视图与精确 ID 原则，没有按标题或年龄扫描。
+- 根因是 `ck-zcode-cleanup.py` 只清理 `tasks`、历史表和分组派生表，遗漏了同样没有外键的 `session_creation_commands` 创建幂等映射。新增三条先失败后通过的 `session-safety` 回归，覆盖跨 workspace 多映射、仅侧栏草稿和坏 schema 回滚重试。
+- 修复后使用同一共享清理入口按精确 ID 清理该草稿：CLI 库仍为 314 条、侧栏库恢复为 146 条，原始 ID 集合无缺失/新增；`tasks`、`session_creation_commands`、分组派生表和精确 ID 进程均归零。私有证据：`/private/tmp/ck-ui-native-reply-20261212-dj211ljy/real-draft-cleanup-20261212.json`。
+- 已将修复后的 helper 以新文件加 `mv` 原子同步到 `~/.codingkeeper/bin/ck-zcode-cleanup.py`，源码与安装副本 SHA 一致；用户 provider 配置及 `.codingkeeper` 的 queue/halt/active-leaf 状态保持不变。桌面直接收到模型回复仍因当前系统锁屏不可观测，未发送新的消息；该边界不影响本次删除清理契约。
+- 本次源码修复提交前仍需执行真实 `pre-commit` full；此前 64 项 full 的历史结果不替代本次改动的门禁。

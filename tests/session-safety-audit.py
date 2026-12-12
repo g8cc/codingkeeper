@@ -190,6 +190,69 @@ class SessionSafetyAudit(unittest.TestCase):
             for table in ('task_group_members', 'task_group_admissions'):
                 self.assertEqual(list(db.execute('SELECT task_id FROM ' + table)), [('sess_other',)], table)
 
+    def test_cleanup_removes_exact_session_creation_commands_across_workspaces(self):
+        self.add('sess_owned', children=True)
+        self.add('sess_other', children=True)
+        with connect(self.tasks) as db:
+            # Native idempotency mappings have no tasks/session foreign key.
+            db.execute('CREATE TABLE session_creation_commands ('
+                       'workspace_key TEXT, client_id TEXT, command_id TEXT, session_id TEXT, '
+                       'PRIMARY KEY (workspace_key, client_id, command_id))')
+            db.executemany('INSERT INTO session_creation_commands VALUES (?,?,?,?)', (
+                ('one', 'desktop', 'create-owned', 'sess_owned'),
+                ('two', 'desktop', 'create-owned', 'sess_owned'),
+                ('one', 'desktop', 'create-other', 'sess_other')))
+        result = self.review_cleanup({'sessionId': 'sess_owned'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other'}))
+        with connect(self.tasks) as db:
+            self.assertEqual(list(db.execute('SELECT session_id FROM session_creation_commands')),
+                             [('sess_other',)])
+        with connect(self.db) as db:
+            self.assertEqual(list(db.execute('SELECT session_id FROM message')), [('sess_other',)])
+
+    def test_cleanup_reclaims_sidebar_only_deferred_draft_and_creation_command(self):
+        self.add('sess_other', children=True)
+        with connect(self.tasks) as db:
+            # New-task UI allocates a sidebar ID before the first persisted turn.
+            db.execute('INSERT INTO tasks VALUES (?,?,?)', ('sess_draft', '', 0))
+            db.execute('CREATE TABLE session_creation_commands (session_id TEXT, command_id TEXT)')
+            db.executemany('INSERT INTO session_creation_commands VALUES (?,?)', (
+                ('sess_draft', 'draft-command'), ('sess_other', 'other-command')))
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other', 'sess_draft'}))
+        result = self.review_cleanup({'sessionId': 'sess_draft'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), ({'sess_other'}, {'sess_other'}))
+        with connect(self.tasks) as db:
+            self.assertEqual(list(db.execute('SELECT session_id FROM session_creation_commands')),
+                             [('sess_other',)])
+        self.assertFalse(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+
+    def test_creation_command_schema_error_preserves_both_stores_then_retries(self):
+        self.add('sess_owned', children=True)
+        with connect(self.db) as db:
+            db.execute('CREATE TABLE input_history (session_id TEXT)')
+            db.execute('INSERT INTO input_history VALUES (?)', ('sess_owned',))
+        with connect(self.tasks) as db:
+            db.execute('CREATE TABLE session_creation_commands (unexpected TEXT)')
+            db.execute('INSERT INTO session_creation_commands VALUES (?)', ('keep',))
+        result = self.review_cleanup({'sessionId': 'sess_owned'})
+        self.assertIn('cleanup', result.stderr.lower())
+        self.assertEqual(self.ids(), ({'sess_owned'}, {'sess_owned'}))
+        with connect(self.db) as db:
+            self.assertEqual(list(db.execute('SELECT session_id FROM message')), [('sess_owned',)])
+            self.assertEqual(list(db.execute('SELECT session_id FROM input_history')), [('sess_owned',)])
+        self.assertTrue(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+        with connect(self.tasks) as db:
+            db.execute('ALTER TABLE session_creation_commands ADD COLUMN session_id TEXT')
+            db.execute('UPDATE session_creation_commands SET session_id=?', ('sess_owned',))
+        result = self.sweep()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ids(), (set(), set()))
+        with connect(self.tasks) as db:
+            self.assertEqual(list(db.execute('SELECT * FROM session_creation_commands')), [])
+        self.assertFalse(list((self.home / '.codingkeeper/zcode-cleanup').glob('*.json')))
+
     def test_derived_schema_error_rolls_back_both_stores_and_remains_retryable(self):
         self.add('sess_owned', children=True)
         with connect(self.db) as db:

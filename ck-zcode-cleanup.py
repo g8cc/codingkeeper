@@ -191,7 +191,7 @@ def register_disposable(sid, kind, owner_pid=None):
 
 
 def delete_optional_rows(conn, schema, table, column, sid):
-    # These native projection/history tables predate their session/task FK.
+    # Native history, projections and creation mappings may lack a session/task FK.
     # Older ZCode schemas may omit them, but malformed existing tables must
     # roll back the entire attached-DB transaction and retain the request.
     entry = conn.execute('SELECT type FROM ' + schema + '.sqlite_master WHERE name=?',
@@ -226,7 +226,8 @@ def purge(request, path):
                     ('main', 'input_history', 'session_id'),
                     ('main', 'session_runtime_presence', 'session_id'),
                     ('sidebar', 'task_group_members', 'task_id'),
-                    ('sidebar', 'task_group_admissions', 'task_id')):
+                    ('sidebar', 'task_group_admissions', 'task_id'),
+                    ('sidebar', 'session_creation_commands', 'session_id')):
                 delete_optional_rows(conn, schema, table, column, request['id'])
             conn.execute('DELETE FROM session WHERE id=?', (request['id'],))
             conn.execute('DELETE FROM sidebar.tasks WHERE task_id=?', (request['id'],))
