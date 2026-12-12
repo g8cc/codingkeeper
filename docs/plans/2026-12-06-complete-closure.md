@@ -21,7 +21,7 @@
 | G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 2026-12-11 已直接操作正式安装面板：桌面定向点击后 22→540 点展开，随后观察到 22 点收起；截图与 AX 均有证据。实际暂停列表和收起计数 Codex 3/ZCode 15 可读。窗口枚举漏掉 layer 25、窗口定向点击未落地属于自动化路径限制，桌面点击可用。解锁后真实 runner 的等待新增 headless 待处理 1、暂停后时间提示消失均已观察；TERM 退出遗留 active=true 已复现并修复，真实运行后状态立即 stopped。随后已在同一正式安装面板观察到运行 headless 1，TERM 后运行项消失（83.19 秒、早于 120 秒过期兜底）；等待、暂停与退出刷新均有真实截图。自有项目已清理，其余登记原样保留 |
 | G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；2026-12-11 隔离 KeyDrop 一次性探针也在 55 秒超时、未取得会话 ID；默认 Pi hub 仍未通过。|
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
-| G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。内置文件工具读取审查仍未验证，不以本次内联路线覆盖 |
+| G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。2026-12-12 另经 production ZCode 审查入口完成一次有完整原生证据的文件工具审查：11 次 Read、1 次 Glob 全部只读成功，38.59 秒、退出 0、BUGS: 0。Codex 原生文件工具路线仍未通过，不以 ZCode 结果替代该单独路线 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
 | G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 提交 `6089a15` 的真实 pre-commit 覆盖 64/64、零失败；`watchdog-deploy` 在隔离 HOME 的 2 项 SKIP 单独保留，`keys` 为库存 report。提交后 2026-12-12 真实 HOME `python3 tests/watchdog-deploy-audit.py -v` 为 32/32、无 SKIP；26/26 runtime 文件与仓库一致，3 个已加载 LaunchAgent 的 plist 语义值及加载参数与模板一致。本机 `ck-provider.py`、`ck-review-process.py` 已先备份再原子同步；未重启 watchdog、daily、alive 或已有 runner。完整本机验收见本节 2026-12-12 补记与私有证据索引。|
 
@@ -484,3 +484,11 @@
 - 修复后使用同一共享清理入口按精确 ID 清理该草稿：CLI 库仍为 314 条、侧栏库恢复为 146 条，原始 ID 集合无缺失/新增；`tasks`、`session_creation_commands`、分组派生表和精确 ID 进程均归零。私有证据：`/private/tmp/ck-ui-native-reply-20261212-dj211ljy/real-draft-cleanup-20261212.json`。
 - 已将修复后的 helper 以新文件加 `mv` 原子同步到 `~/.codingkeeper/bin/ck-zcode-cleanup.py`，源码与安装副本 SHA 一致；用户 provider 配置及 `.codingkeeper` 的 queue/halt/active-leaf 状态保持不变。桌面直接收到模型回复仍因当前系统锁屏不可观测，未发送新的消息；该边界不影响本次删除清理契约。
 - 本次源码修复提交前仍需执行真实 `pre-commit` full；此前 64 项 full 的历史结果不替代本次改动的门禁。
+
+
+### 2026-12-12：ZCode 原生文件工具审查补验
+
+- 对同一已验收候选与冻结证据，使用正式 `codexc-review-leaf --lane zcode`、KeyDrop 可用模型 `xing4.1-preview`，在隔离 HOME/双库内实际审查。一次完整捕获的原生回合耗时 38.59 秒、退出 0；11 次 `Read` 和 1 次 `Glob` 均完成，原生记录全部 `read_only=1`、`destructive=0`，无工具错误，最终 `BUGS: 0`。这补齐通用审查能力的原生文件工具证据，不增加原 receipt 中的审查轮数。
+- 审查结束后通过生产清理入口回收隔离 session，主记录为零，无待清理请求，私有凭证已移除；该次审查前后用户配置、原任务源码、冻结证据和既有 acceptance 均未改动。已验收叶子的额外验证关闭用量写入，避免重写既有账本。
+- 两次此前的私有验证器尝试未完整捕获原生工具记录，均不计作完整通过；另一次 Codex 原生文件工具探针在 160 秒超时，没有工具事件或最终结论，该路线仍未通过。生产代码未因验证器捕获问题而改动。
+- 报告与原生工具记录：`/private/tmp/ck-zcode-native-review-20261212-gf7celq0/report.json`、`round1.native.db-capture.json`、`round1.final.txt`。私有归档位于 `~/.codingkeeper/verification/2026-12-12-local-closure/`，对应 `g08_native_zcode_review.json`、`g08_native_tool_capture.json`、`g08_native_final_text.txt`；总索引与 manifest 哈希已同步。凭证和会话原文不写入 Git。
