@@ -1,6 +1,6 @@
 # 2026-12-06 全部已识别事项闭环总目标
 
-状态：进行中。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。2026-12-12 提交 `6089a15` 后，真实 HOME 部署审计、helper 同步和 LaunchAgent 核对已补齐；G01 删除与同一展开侧栏的最终态已有正向证据；当前总目标仍受明确的外部模型边界约束，不能以本轮部署通过宣称全部完成。
+状态：进行中（本地约定范围已完成，外部模型验收按用户决定暂缓）。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。2026-12-12 提交 `6089a15` 后，真实 HOME 部署审计、helper 同步和 LaunchAgent 核对已补齐；G01 删除与同一展开侧栏的最终态已有正向证据；当前总目标仍受明确的外部模型边界约束，不能以本轮部署通过宣称全部完成。
 
 ## 范围与完成规则
 
@@ -14,7 +14,7 @@
 
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
-| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | **删除验收已闭环。** 2026-12-11 三条新增回归在旧版全失败；修复后 `session-safety` 24/24。真实自有 ZCode session 精确删除，CLI 主记录、消息/用量/输入历史/运行登记及侧栏派生行清零，活动指针保护与其他 ID 保留通过。桌面创建并发送轻量消息；一个模型回合因余额限制未返回，另一自有 session 经原 ID CLI continuation 收到 assistant marker（不冒称 GUI 原生回复）。随后删除两条自有记录；双库检查零残留，最终同一展开侧栏截图 `cua/129-get_window_state.png` 与 `g01-final-gui-and-double-db.json` 显示自有项目/任务缺席、其他项目仍在。测试项目在侧栏盘点前已是 deleted tombstone，故没有“删除前空项目框”的独立截图；最终可见状态已核验，不构成遗留。dsh 没有现成物理删除路径，不新增并发不安全的清库器。|
+| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | **删除验收已闭环。** 2026-12-11 三条新增回归在旧版全失败；修复后 `session-safety` 24/24。真实自有 ZCode session 精确删除，CLI 主记录、消息/用量/输入历史/运行登记及侧栏派生行清零，活动指针保护与其他 ID 保留通过。桌面创建并发送轻量消息；首轮原始报告为 `empty_model_response`，另一个自有 session 经原 ID CLI continuation 收到 assistant marker（不冒称 GUI 原生回复，也不将其他项目截图中的余额提示归为本测试原因）。随后删除两条自有记录；双库检查零残留，最终同一展开侧栏截图 `cua/129-get_window_state.png` 与 `g01-final-gui-and-double-db.json` 显示自有项目/任务缺席、其他项目仍在。测试项目在侧栏盘点前已是 deleted tombstone，故没有“删除前空项目框”的独立截图；最终可见状态已核验，不构成遗留。dsh 没有现成物理删除路径，不新增并发不安全的清库器。|
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
 | G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；ZCode 当前结构化回执的传递/解析已补齐，真实 production headless worker 的 15972/127 tokens、1 request 与原生 turn_usage 完全一致，费用仍 unknown；dsh 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 按用户确认的本地范围完成：版本化自包含制品、隔离 HOME 安装/升级/回滚及状态保留已有证据。正式签名与公开发布暂不做，不再作为本次卡点；桌面与 launchd 的实际安装态独立核对 |
@@ -27,15 +27,15 @@
 
 ## 当前执行顺序
 
-1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。首轮同一侧栏“暂无任务”已实际截图；第二个补测会话已取得真实回复并精确删除，当前锁屏后的同一侧栏视觉补验另记。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
+1. G01：自建真实 ZCode 会话的回合、活动指针保护和精确删除已执行；修复无外键派生记录残留，并完成 full 后提交。首轮同一侧栏“暂无任务”已实际截图；第二个补测会话已取得原 ID CLI 真实回复并精确删除，最终同一展开侧栏已验证自有项目/任务缺席、其他项目保留。dsh 原生 archive 与物理删除分开记录，不恢复已撤回的不安全清理草案。
 2. G05：正式安装 App 的展开/收起、受控等待/暂停计数及真实 runner 退出刷新已有证据；保留 SIGKILL 的 120 秒过期兜底边界。
 3. G02/G03/G06：Claude/default Pi hub 的模型可用性按用户决定先搁置；已验证的私有 Pi provider 保留成功证据。ZCode 本轮发现的真实用量缺口已修复并核对原生账本，不归为模型问题。
 4. G07：真实模型受控长任务、暂停、实际原生工具执行中强杀恢复及 180 秒 idle 已通过，按报告时长保留边界，不追加无上限 endurance。
-5. G04/G10：仅本地使用，不签名/公开发布；冻结本批源码、完整提交门禁、原子同步必要 helper 并复核安装态。
+5. G04/G10：仅本地使用，不签名/公开发布；源码完整提交门禁、必要 helper 原子同步及本机安装态核对已完成。后续文档提交仍通过真实 full，最终结果集中到私有验收索引。
 
 ## 进度与剩余事实
 
-- 持续目标已建立；截至本轮续接仍未满足整体完成条件，继续按 G01–G10 清单推进。
+- 本地约定范围的已识别缺陷修复、G01 删除、G05 桌面交互、受控 G07/G08 与 G10 实装核对已有通过证据。G02/G03/G06 的 Claude/default Pi hub 外部模型验收按用户决定暂缓；直接 GUI 成功回复、原生文件工具审查及通宵多工具 endurance 保留各自未验证边界，不能将其写成整体通过。
 - 2026-12-07 会话绑定源码快照 full：`/private/tmp/ck-closure-20261207-session-binding-final-full.json`；62/62 预计项齐全，59 pass、2 pass-with-skips、1 report，退出码文件为 0，`cleanup_complete=true`、`cleanup_errors=[]`。该快照于 22:17 结束，晚于 pane 会话绑定修改，但早于本计划续接中新增的版本制品代码/文档；不能替代最终全量验收。SKIP 为 syntax Swift 探针（工具链探针未覆盖）和隔离 HOME 下 watchdog-deploy 的两个安装态检查。
 - 本计划建立时尚未将 G02–G10 记为完成。每项新增结果在此追加证据与实际结论。
 
@@ -467,4 +467,12 @@
 - 更新本地 helper 前，安装副本与已知历史源码哈希完全吻合；旧文件备份在 `/private/tmp/ck-all-closure-20261206-eurti_pr/installed-helper-backup-20261212/`，随后同目录临时文件加 `os.replace` 原子替换。当前 `ck-provider.py` 与 `ck-review-process.py` 安装副本分别与 `6089a15` 源码哈希一致；共核对 26 个 runtime 文件，零缺失、零漂移。
 - `python3 tests/watchdog-deploy-audit.py -v` 在真实 HOME 下 32/32、零失败、零 SKIP；结果日志为 `/private/tmp/ck-all-closure-20261206-eurti_pr/real-home-watchdog-deploy-20261212.log`。3 个已加载 LaunchAgent 的解析后 plist 参数与仓库模板匹配，`launchctl print` 参数亦匹配；观察时 watchdog 为 running，daily/alive 为 loaded、not running（不据此宣称定时任务本次已执行）。未重载服务；心跳采样年龄约 110 秒。摘要证据：`/private/tmp/ck-all-closure-20261206-eurti_pr/real-home-installed-verification-20261212.json`。
 - 01:47 +08:00 的当前桌面复核确认 `IOConsoleLocked=Yes` / `CGSSessionScreenIsLocked=Yes`；CodingKeeper 进程已在运行但没有可寻址窗口，桌面截图失败。没有重启 App、尝试绕过锁屏或发送 GUI 输入。此结果不否定 2026-12-11 已通过的 G05 展开/收起、计数和 runner 退出刷新证据，也不把当前重试算作 GUI 通过。
-- 总目标仍进行中：G02/G03/G06 中 Claude 与默认 Pi hub 的模型可用性按用户决定暂缓，G04 公开发布不在本地范围；G01 删除验收已闭环：最终同一展开侧栏可见自有项目/任务缺席，其他项目仍在；测试项目在盘点前已删除，所以没有独立“删除前空项目框”截图不构成缺口。直接 GUI 收到模型回答仍未验证（一个回合因余额限制失败），但原 ID CLI continuation 已取得 assistant marker，且这不影响删除契约验收。系统当前锁屏只阻止额外 GUI 操作，不撤销既有 G01/G05 证据。其余 G01–G10 状态以本表为准。
+- 总目标仍进行中：G02/G03/G06 中 Claude 与默认 Pi hub 的模型可用性按用户决定暂缓，G04 公开发布不在本地范围；G01 删除验收已闭环：最终同一展开侧栏可见自有项目/任务缺席，其他项目仍在；测试项目在盘点前已删除，所以没有独立“删除前空项目框”截图不构成缺口。直接 GUI 收到模型回答仍未验证（首轮报告为 `empty_model_response`，不能确认是余额限制），但原 ID CLI continuation 已取得 assistant marker，且这不影响删除契约验收。当次系统锁屏只阻止额外 GUI 操作，不撤销既有 G01/G05 证据；后续解锁补验另记。其余 G01–G10 状态以本表为准。
+
+
+### 2026-12-12：最终证据归并与桌面回复边界复核
+
+- 后续文档提交 `7fd8ea1`、`6679da6` 也各自通过真实 pre-commit full：64 项齐全、零失败；隔离 HOME 的 watchdog-deploy 仍有 2 项 SKIP，keys 仍为 report。成功后 scratch 自动删除，未留存这两轮完整报告/日志副本；保留“终端已观察到通过”的证据层级，不冒称有完整日志。运行源码相对 `6089a15` 无变化，其完整 stage 日志及本机补验另有独立归档。
+- 纠正此前对 G01 的原因归属：`desktop-report.json` 的 `initial_model_outcome` 明确是 `empty_model_response`；后续同 ID CLI 回复成功有单独报告。最终侧栏截图中其他项目的余额提示不能作为自有测试回合失败原因。G01 删除契约与 G05 安装交互的通过结果保持不变，完整 GUI 成功回复仍未验证。
+- 09:40 +08:00 复查系统已解锁。通过 cua-driver 后台启动当时未运行的 ZCode，窗口可截图但多次仍停在启动页，AX 中没有聊天内容；本轮没有发送输入或创建自有 session。补验前后 CLI/侧栏数量为 314→314、146→146，原有 ID 全部保留，provider 配置哈希不变，CUA 生命周期已结束。报告及截图：`/private/tmp/ck-ui-native-reply-20261212-dj211ljy/report.json` 与 `cua/006-get_window_state.png`。此为额外回复路径的实际未通过证据，不归因于模型余额，也不撤销先前 GUI 删除和计数验收。
+- 最终本机证据索引：`/private/tmp/ck-all-closure-20261206-eurti_pr/final-acceptance-index-20261212.json`。分别记录源码提交、后续文档门禁、真实 HOME 32/32、26 个 runtime 文件/3 个已加载服务、G01/G05 正向证据与外部暂缓项；保留早先红灯报告，不覆盖失败历史。最后一次文档提交的实际退出码、冻结文件哈希和可保留日志随真实 hook 结果写入索引，不以计划替代通过证据。
