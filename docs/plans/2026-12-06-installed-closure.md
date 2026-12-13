@@ -67,3 +67,13 @@
 - 修复后的 `ck-zcode-cleanup.py` 已通过新文件 + 原子 `mv` 同步到 `~/.codingkeeper/bin/ck-zcode-cleanup.py`；同步前保留副本，源码/安装 SHA 一致。watchdog 进程未被重启，现有 queue/halt/session 指针未改。
 - 真实空草稿已通过共享清理入口精确回收，CLI 314、侧栏 146，原有 ID 集合完全保持；创建映射及其它该 ID 派生行归零。原始结果与安装同步证据保存在 `/private/tmp/ck-ui-native-reply-20261212-dj211ljy/`，不写入 Git。
 - 本次变更的完整源码门禁仍以提交前真实 `.githooks/pre-commit` 为准；系统锁屏导致的直接 GUI 模型回复继续列为未验证边界。
+
+
+## 2026-12-13 GUI 原生对话补验
+
+在已有 `test` 目录和项目中，正式 ZCode GUI 已收到精确 assistant marker，原生回合 4.224 秒完成、无工具调用。本次创建的两条自有会话经生产清理入口精确回收；双库 53 组关联核对均为零，同一展开侧栏的测试任务已消失，原项目及历史任务保留。后台输入延迟造成提示重复、删除后的打开详情缓存、侧栏同步导入一条历史任务和 provider 配置期间变化均按实际观察记录，不将任何一项隐去以凑验收结果。详细 ID、集合变化、截图与私有报告见[总闭环计划补记](2026-12-06-complete-closure.md)。此前“GUI 原生成功回复尚未验证”为历史状态，本次补齐该项；Claude/default Pi hub 与长时边界保持不变。
+
+
+## 2026-12-13 Codex 审查路线与最终文档门禁
+
+production `codexc-review-leaf --lane codex` 已使用真实 Codex CLI 完成原生文件工具审查：隔离 HOME、只读 sandbox，3 次读取命令成功，49.94 秒退出 0，最终 `BUGS: 0`。此项使用经哈希核对的历史证据副本，不重跑原 gate、不改写原 receipt；前次 160 秒超时的原因仍未确定。本次没有 runtime/test 源码改动或新的安装同步，GUI 与审查补验文档由真实 pre-commit full 一并验收，完整日志及提交信息归入私有总索引。证据入口与剩余边界见[总闭环计划](2026-12-06-complete-closure.md)。

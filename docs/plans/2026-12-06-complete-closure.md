@@ -1,6 +1,6 @@
 # 2026-12-06 全部已识别事项闭环总目标
 
-状态：进行中（本地约定范围已完成，外部模型验收按用户决定暂缓）。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。2026-12-12 提交 `6089a15` 后，真实 HOME 部署审计、helper 同步和 LaunchAgent 核对已补齐；G01 删除与同一展开侧栏的最终态已有正向证据；当前总目标仍受明确的外部模型边界约束，不能以本轮部署通过宣称全部完成。
+状态：进行中（本地约定范围已完成，外部模型验收按用户决定暂缓）。2026-12-11 用户已明确：自行创建一次性会话完成 G01；直接操作本地 GUI 验证 G05；Claude 模型可用性所限的 G02/G03/G06 先搁置；G04 仅本地使用，不正式发布。2026-12-12 提交 `6089a15` 后，真实 HOME 部署审计、helper 同步和 LaunchAgent 核对已补齐；G01 删除与同一展开侧栏的最终态已有正向证据；2026-12-13 已在现有 `test` 项目完成 ZCode GUI 原生成功回复、双库精确删除及同一展开侧栏补验，并经 production Codex 审查入口完成原生文件工具审查；总目标仍保留明确的外部模型边界，不能宣称所有 provider 已完成验收。
 
 ## 范围与完成规则
 
@@ -14,16 +14,16 @@
 
 | ID | 用户结果与验收出口 | 状态 / 当前证据 |
 | --- | --- | --- |
-| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | **删除验收已闭环。** 2026-12-11 三条新增回归在旧版全失败；修复后 `session-safety` 24/24。真实自有 ZCode session 精确删除，CLI 主记录、消息/用量/输入历史/运行登记及侧栏派生行清零，活动指针保护与其他 ID 保留通过。桌面创建并发送轻量消息；首轮原始报告为 `empty_model_response`，另一个自有 session 经原 ID CLI continuation 收到 assistant marker（不冒称 GUI 原生回复，也不将其他项目截图中的余额提示归为本测试原因）。随后删除两条自有记录；双库检查零残留，最终同一展开侧栏截图 `cua/129-get_window_state.png` 与 `g01-final-gui-and-double-db.json` 显示自有项目/任务缺席、其他项目仍在。测试项目在侧栏盘点前已是 deleted tombstone，故没有“删除前空项目框”的独立截图；最终可见状态已核验，不构成遗留。dsh 没有现成物理删除路径，不新增并发不安全的清库器。|
+| G01 | 会话删除只处理明确自有 ID；双库、派生物、活进程和全部指针安全 | **删除验收已闭环。** 2026-12-11 三条新增回归在旧版全失败；修复后 `session-safety` 24/24。真实自有 ZCode session 精确删除，CLI 主记录、消息/用量/输入历史/运行登记及侧栏派生行清零，活动指针保护与其他 ID 保留通过。桌面创建并发送轻量消息；首轮原始报告为 `empty_model_response`，另一个自有 session 经原 ID CLI continuation 收到 assistant marker（不冒称 GUI 原生回复，也不将其他项目截图中的余额提示归为本测试原因）。随后删除两条自有记录；双库检查零残留，最终同一展开侧栏截图 `cua/129-get_window_state.png` 与 `g01-final-gui-and-double-db.json` 显示自有项目/任务缺席、其他项目仍在。测试项目在侧栏盘点前已是 deleted tombstone，故没有“删除前空项目框”的独立截图；最终可见状态已核验，不构成遗留。2026-12-13 另在已有 `test` 项目取得直接 GUI assistant marker，精确回收本次两条自有 ID，双库 53 组核对及同一展开侧栏均通过，详见本计划当日补记。dsh 没有现成物理删除路径，不新增并发不安全的清库器。|
 | G02 | 四工具 TUI 即使同 cwd、多 pane、daemon/恢复也绑定准确主会话；无证据不猜 | 部分完成；Codex、OpenCode、Pi（私有 OpenCode-compatible provider）的同 cwd 双窗、新建响应和原 ID 恢复均有真实证据；Claude 真实 TUI 已启动并绑定 session，但恢复未取得 assistant 完成。独立 TUI 证据显示模型未识别及 503，不能据此确认自动恢复请求的结果；2026-12-11 另一隔离 KeyDrop 候选的一次性探针在 55 秒超时、没有原生事件/会话 ID。默认 Pi hub 仍超时。|
 | G03 | 六工具 worker/review/repair 的项目/叶子用量可核对，未知费用明确，预算并发与恢复守住上限 | 部分完成；Codex 真实 production loop 的 worker/repair 为 10774/8、10848/20 tokens，均 1 request，与同叶自动账本完全一致；OpenCode 与 Pi 也有真实用量对照，费用缺回执保持 unknown；ZCode 当前结构化回执的传递/解析已补齐，真实 production headless worker 的 15972/127 tokens、1 request 与原生 turn_usage 完全一致，费用仍 unknown；dsh 无结构化 usage 时按 unknown。Claude 的有效 provider 回合尚未完成（2026-12-11 隔离候选探针 55 秒超时且无 native event/session ID），六工具整体不宣称闭环。|
 | G04 | 版本化、自包含安装制品，干净环境安装、升级、回滚保留用户状态 | 按用户确认的本地范围完成：版本化自包含制品、隔离 HOME 安装/升级/回滚及状态保留已有证据。正式签名与公开发布暂不做，不再作为本次卡点；桌面与 launchd 的实际安装态独立核对 |
 | G05 | 正式安装桌面真实展开/收起，等待/暂停计数对应，runner 退出刷新 | 2026-12-11 已直接操作正式安装面板：桌面定向点击后 22→540 点展开，随后观察到 22 点收起；截图与 AX 均有证据。实际暂停列表和收起计数 Codex 3/ZCode 15 可读。窗口枚举漏掉 layer 25、窗口定向点击未落地属于自动化路径限制，桌面点击可用。解锁后真实 runner 的等待新增 headless 待处理 1、暂停后时间提示消失均已观察；TERM 退出遗留 active=true 已复现并修复，真实运行后状态立即 stopped。随后已在同一正式安装面板观察到运行 headless 1，TERM 后运行项消失（83.19 秒、早于 120 秒过期兜底）；等待、暂停与退出刷新均有真实截图。自有项目已清理，其余登记原样保留 |
 | G06 | 六工具真实有效配置改变后的故障恢复，原会话 ID 连续、调用有界、无凭证泄露 | 部分完成但已大幅收敛；Codex、OpenCode、dsh、Pi（私有 OpenCode-compatible provider）和 ZCode 均已取得真实 401→waiting_provider→有效配置→原 ID 自动成功回合，凭证、用户配置和自有进程清理均通过。Claude 已取得真实 401→waiting_provider，但恢复未取得 assistant 完成；独立 TUI 证据显示模型未识别及 503，无法确认有效恢复请求的结果；2026-12-11 隔离 KeyDrop 一次性探针也在 55 秒超时、未取得会话 ID；默认 Pi hub 仍未通过。|
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
-| G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。2026-12-12 另经 production ZCode 审查入口完成一次有完整原生证据的文件工具审查：11 次 Read、1 次 Glob 全部只读成功，38.59 秒、退出 0、BUGS: 0。Codex 原生文件工具路线仍未通过，不以 ZCode 结果替代该单独路线 |
+| G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。2026-12-12 另经 production ZCode 审查入口完成一次有完整原生证据的文件工具审查：11 次 Read、1 次 Glob 全部只读成功，38.59 秒、退出 0、BUGS: 0。2026-12-13 production Codex 原生文件工具路线也已通过：3 次原生命令读取、49.94 秒、退出 0、BUGS: 0；两条路线各有独立证据，不增加历史 receipt 的审查轮数 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 提交 `6089a15` 的真实 pre-commit 覆盖 64/64、零失败；`watchdog-deploy` 在隔离 HOME 的 2 项 SKIP 单独保留，`keys` 为库存 report。提交后 2026-12-12 真实 HOME `python3 tests/watchdog-deploy-audit.py -v` 为 32/32、无 SKIP；26/26 runtime 文件与仓库一致，3 个已加载 LaunchAgent 的 plist 语义值及加载参数与模板一致。本机 `ck-provider.py`、`ck-review-process.py` 已先备份再原子同步；未重启 watchdog、daily、alive 或已有 runner。完整本机验收见本节 2026-12-12 补记与私有证据索引。|
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 最新已提交快照 `587d7c0` 的真实 pre-commit 覆盖 64 阶段（62 pass、1 pass_with_skips、1 库存 report），零失败；`watchdog-deploy` 在隔离 HOME 的 2 项 SKIP 单独保留，`keys` 为库存 report。提交后 2026-12-12 真实 HOME `python3 tests/watchdog-deploy-audit.py -v` 为 32/32、无 SKIP；26/26 runtime 文件与仓库一致，3 个已加载 LaunchAgent 的 plist 语义值及加载参数与模板一致。本机 `ck-provider.py`、`ck-review-process.py` 已先备份再原子同步；未重启 watchdog、daily、alive 或已有 runner。完整本机验收见本节 2026-12-12 补记与私有证据索引。|
 
 ## 当前执行顺序
 
@@ -35,7 +35,7 @@
 
 ## 进度与剩余事实
 
-- 本地约定范围的已识别缺陷修复、G01 删除、G05 桌面交互、受控 G07/G08 与 G10 实装核对已有通过证据。G02/G03/G06 的 Claude/default Pi hub 外部模型验收按用户决定暂缓；直接 GUI 成功回复、原生文件工具审查及通宵多工具 endurance 保留各自未验证边界，不能将其写成整体通过。
+- 本地约定范围的已识别缺陷修复、G01 删除、G05 桌面交互、受控 G07/G08 与 G10 实装核对已有通过证据；2026-12-13 直接 ZCode GUI 成功回复与精确清理也已补验。ZCode 和 Codex 的独立原生文件工具审查分别于 2026-12-12、2026-12-13 通过。G02/G03/G06 的 Claude/default Pi hub 外部模型验收按用户决定暂缓；通宵或六工具 endurance 未验证，保留实际受控时长边界。
 - 2026-12-07 会话绑定源码快照 full：`/private/tmp/ck-closure-20261207-session-binding-final-full.json`；62/62 预计项齐全，59 pass、2 pass-with-skips、1 report，退出码文件为 0，`cleanup_complete=true`、`cleanup_errors=[]`。该快照于 22:17 结束，晚于 pane 会话绑定修改，但早于本计划续接中新增的版本制品代码/文档；不能替代最终全量验收。SKIP 为 syntax Swift 探针（工具链探针未覆盖）和隔离 HOME 下 watchdog-deploy 的两个安装态检查。
 - 本计划建立时尚未将 G02–G10 记为完成。每项新增结果在此追加证据与实际结论。
 
@@ -492,3 +492,25 @@
 - 审查结束后通过生产清理入口回收隔离 session，主记录为零，无待清理请求，私有凭证已移除；该次审查前后用户配置、原任务源码、冻结证据和既有 acceptance 均未改动。已验收叶子的额外验证关闭用量写入，避免重写既有账本。
 - 两次此前的私有验证器尝试未完整捕获原生工具记录，均不计作完整通过；另一次 Codex 原生文件工具探针在 160 秒超时，没有工具事件或最终结论，该路线仍未通过。生产代码未因验证器捕获问题而改动。
 - 报告与原生工具记录：`/private/tmp/ck-zcode-native-review-20261212-gf7celq0/report.json`、`round1.native.db-capture.json`、`round1.final.txt`。私有归档位于 `~/.codingkeeper/verification/2026-12-12-local-closure/`，对应 `g08_native_zcode_review.json`、`g08_native_tool_capture.json`、`g08_native_final_text.txt`；总索引与 manifest 哈希已同步。凭证和会话原文不写入 Git。
+
+
+### 2026-12-13：现有 test 项目的 GUI 原生回复与精确清理补验
+
+- 按用户解锁后的授权，使用 `cua-driver` 操作已打开的 `test` 目录（实际 cwd 为 `/Users/wardonguo/Documents/work/code/AI/AIworkspace/test`，已有项目 ID `3d6c961e-9b78-4fb8-b1e1-329dc0b8c81b`）。没有为此次重试新建项目或目录，保留其既有侧栏名称 `ck-disposable-gui-reply`。
+- 自有 session `sess_6deafe05-9cc8-448c-ab03-25013a4bc5b6` 在桌面原生对话中收到精确回复 `CK_GUI_OK_20261213_E0B69`；UI 显示 `GLM-5.4 最高`。assistant 原生创建至完成为 4.224 秒，`last_outcome=completed`，工具调用为 0，实际桌面截图与原生记录相互对应。本次输入存在后台投递延迟：前台重试后，发出的气泡含两份相同提示；不将其记录为单次无重复输入验收。
+- 使用源码与安装 SHA 一致的生产 `ck-zcode-cleanup.py request probe`，仅回收上述会话及本次空草稿 `sess_dc8d7aee-9a12-46e0-a18d-cee9ab2ff515`，两次退出均为 0。独立只读核对双库 53 组 ID/关联列，主记录、消息、用量、历史、运行登记、分组和创建映射等均零残留；待清理请求为 0，未发现包含这两条 ID 的活动进程。相关状态和派生文件未命中；另外检查 dsh 的 238 个存储/会话文件，其中 81 个 zstd 解压后核对，零命中且无读取错误。工作区内无关的大型构建制品不当作投影检查对象。
+- 清理后回到同一展开项目侧栏：AX 快照 `052` 和窗口截图 `053` 均显示本次测试任务已消失，原历史任务仍在。删除后的已打开详情一度保留旧对话缓存；不将该缓存视为仍存在的原生 session，也不据此重建或续接已删 ID。部分窗口截图与 AX 存在滞后，早期快照 `034` 仍可见任务，完整轨迹保留该现象，不以清理命令退出码替代最终侧栏证据。
+- 基线和最终集合：CLI session 为 320→320，原 ID 集合完全保持；项目为 20→20，原 ID 集合完全保持；侧栏 task 为 148→149，仅新增一条同步回来的既有历史 session `sess_6af3fc6e-08fc-4274-bcfb-dd2ac3d30cf5`，其创建时间早于本轮，且已在初始 CLI 集合中。该任务不属于测试，已保留，不为凑总数删除。
+- `config.json` 哈希保持；`provider_config.json` 在基线后发生内容变化（来源未判定）。本轮没有执行配置写入，保留当前值、不回滚，也不宣称所有配置哈希不变。CUA 生命周期已结束，自有 MCP 客户端已退出。
+- 私有证据根：`~/.codingkeeper/verification/2026-12-13-gui-reply-unlocked-e0b69_pq/`，入口 `result.json`、`native-reply-result.json`、`sidebar-verification.json`、两张相关区域裁剪图及 `manifest.json`。只保留必要元数据和测试内容；无关桌面截图及注入上下文原文不进入公开仓库。旧总索引已关联本次结果，原有候选、账本与 receipt 不改写。
+- 本轮没有 runtime/test 改动；只补实际验收与文档。GUI 补验记录先通过 docs 校验；本次与下述 Codex 补验文档合并提交，提交前由真实 `.githooks/pre-commit` 执行 full，不以已提交快照 `587d7c0` 的历史结果替代本次门禁。
+
+
+### 2026-12-13：Codex 原生文件工具审查补验与文档归并
+
+- 使用 production `codexc-review-leaf --lane codex`、真实 `codex-cli 0.177.1`，沿用用户配置的 `custom` provider、`gpt-6.1-sol` 和 `ultra` reasoning。审查在隔离 HOME、`--ephemeral --sandbox read-only` 下执行，180 秒上限内于 49.94 秒完成、退出 0，最终 `BUGS: 0`。私有包装器仅追加 `--json` 并保存原生事件，不提供工具结果或审查结论，production adapter 源码未改。
+- 原生事件记录了 3 次成功命令，逐项读取 diff、baseline/candidate manifest、问候实现与测试/gate 的内容寻址 blob，以及原 gate 日志；3 次退出码均为 0。`turn.completed` 的 input/output 为 59711/1021 tokens，cached input 33732、reasoning output 373；不以这些额外审查用量改写原交付账本或 receipt。
+- 历史候选的 manifest/diff 已按生命周期清理，因此从此前保存的完整内联 packet 重建一次性证据副本；重新验证 8 个 blob 的 SHA256，候选仍为 `75fbfbc062ba725945acc6804e70b1d223746ddd`。本次读取历史 gate 输出，没有重新执行 gate，也没有增加 receipt `6664d8b85357474c96f5c5c3db772297` 的审查轮数。重建副本、原候选的 receipt/journal/usage 及真实项目 queue/halt/active-leaf 均保持原值。
+- 先前 Codex 探针在 160 秒超时，只有 thread/turn started，没有原生工具事件或最终响应；该失败原样保留，超时根因尚未确定。本次实际完成补齐该路线的验收，不据此宣称修复了一个 Keeper 代码缺陷，也不承诺未来 provider 调用均不会超时。
+- 复测前后 Codex/ZCode 用户配置哈希一致，私有凭证、隔离 HOME 和包装器已回收，没有匹配的自有遗留进程。私有证据根为 `~/.codingkeeper/verification/2026-12-13-codex-native-closure-3s_6bgdn/`，入口 `result.json`、`configured-result.json`、原生事件与 `manifest.json`；总证据索引同步关联，历史失败不覆盖。
+- GUI 与本次 Codex 的验收文档合并提交；本次实际 full 报告、各阶段日志、冻结文件哈希和最终 commit 写入私有总证据目录，仍保留隔离 HOME 的 SKIP 边界。当前未验仅为按用户决定暂缓的 Claude 有效 provider 回合/用量/恢复、默认 Pi hub 响应，以及未开展的通宵或六工具 endurance；G04 公开发布不在本次范围。
