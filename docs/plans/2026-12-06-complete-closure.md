@@ -23,7 +23,7 @@
 | G07 | 当前版本受控长时任务及暂停/崩溃恢复，资源曲线、结束清理有证据 | 受控范围完成；2026-12-11 真实 ZCode worker：135 秒活动心跳（最大年龄 26.82 秒）、ck pause 1.61 秒停止；确认原生 Bash 工具 running 后 SIGKILL runner，随后原会话恢复完成两项源码提交/receipt；180 秒 idle 36 个样本，文件数 97→97、RSS 3004→3088 KB，最终锁/子进程/登记清理通过。审查器是生命周期夹具；不是通宵或六工具 endurance，真实独立审查另见 G08 |
 | G08 | 至少一项实际源码交付的任务、gate、独立审查、receipt 可追溯 | 此项完成；真实候选 `75fbfbc`、gate、两轮独立真实 Codex 审查（完整捕获证据内联、均 BUGS: 0）及正常 accept 事务已核对；receipt `6664d8b85357474c96f5c5c3db772297`、队列与 journal 一致。2026-12-12 另经 production ZCode 审查入口完成一次有完整原生证据的文件工具审查：11 次 Read、1 次 Glob 全部只读成功，38.59 秒、退出 0、BUGS: 0。2026-12-13 production Codex 原生文件工具路线也已通过：3 次原生命令读取、49.94 秒、退出 0、BUGS: 0；两条路线各有独立证据，不增加历史 receipt 的审查轮数 |
 | G09 | 历史 review-needed 工单逐条核对、以现有证据核销，保留真实人工暂停原因 | 已完成逐条 disposition 并追加证据；未改 queue 或现存 loop.halt，人工暂停原样保留 |
-| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 最新已提交快照 `587d7c0` 的真实 pre-commit 覆盖 64 阶段（62 pass、1 pass_with_skips、1 库存 report），零失败；`watchdog-deploy` 在隔离 HOME 的 2 项 SKIP 单独保留，`keys` 为库存 report。提交后 2026-12-12 真实 HOME `python3 tests/watchdog-deploy-audit.py -v` 为 32/32、无 SKIP；26/26 runtime 文件与仓库一致，3 个已加载 LaunchAgent 的 plist 语义值及加载参数与模板一致。本机 `ck-provider.py`、`ck-review-process.py` 已先备份再原子同步；未重启 watchdog、daily、alive 或已有 runner。完整本机验收见本节 2026-12-12 补记与私有证据索引。|
+| G10 | 最终全部源码 full 齐全、SKIP 单独补证、实装匹配；文档与完整交接一致 | 最新已提交快照 `d047f5d` 于 2026-12-13 通过真实 pre-commit：64/64 检查齐全，62 pass、1 pass_with_skips、1 库存 report，零失败；`watchdog-deploy` 隔离 HOME 的 2 项部署探针 SKIP 如实保留，`keys` 为 report。`cleanup_complete=true`、无 cleanup error，64 份阶段日志及 harness 报告已留存。该文档提交前只更新验收记录，未改 runtime/test 源码；26/26 安装 runtime 文件与仓库一致，保护项目 queue/halt/session 指针未变。此前真实 HOME `watchdog-deploy` 32/32、零 SKIP，3 个已加载 LaunchAgent 参数与模板匹配；两处 helper 已备份并原子同步且服务未重启。逐项证据见本节 2026-12-12/13 补记及私有总索引。|
 
 ## 当前执行顺序
 
