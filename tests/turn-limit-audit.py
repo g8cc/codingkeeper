@@ -154,6 +154,34 @@ if codex_composer_ready 'Ask Codex to do anything'; then echo ready; else echo b
             else:
                 self.assertFalse(halt.exists())
 
+    def test_codex_current_footer_rule_is_still_an_empty_composer(self):
+        # Xingchi's 100-turn error is rendered with a horizontal rule directly
+        # beneath the empty composer and the previous task in the footer. The
+        # cursor and placeholder still prove that no draft is being submitted.
+        screen = "\n".join([
+            "■ {\"error\":{\"code\":\"session_turn_limit_exceeded\"}}",
+            "",
+            "────────────────────────────────────────────────",
+            "» Ask Codex to do anything",
+            "────────────────────────────────────────────────",
+            "  gpt-6.3-astra ultra · /project · 回复",
+            "  TASK_RESULT: DONE",
+            "  ← for agents · ? for shortcuts",
+        ])
+        out = self.shell(
+            'pane=%1; tmux() { if [ "$1" = capture-pane ]; then echo "$SCREEN"; else echo "$CURSOR"; fi; }\n'
+            "if codex_composer_ready 'Ask Codex to do anything'; then echo ready; else echo busy; fi",
+            SCREEN=screen, CURSOR='2,3,1')
+        self.assertEqual(out.strip(), 'ready')
+
+    def test_codex_composer_rejects_non_rule_text_below_placeholder(self):
+        screen = "» Ask Codex to do anything\n  stale draft\n\n  model · /project\n  ← for agents · ? for shortcuts"
+        out = self.shell(
+            'pane=%1; tmux() { if [ "$1" = capture-pane ]; then echo "$SCREEN"; else echo "$CURSOR"; fi; }\n'
+            "if codex_composer_ready 'Ask Codex to do anything'; then echo ready; else echo busy; fi",
+            SCREEN=screen, CURSOR='2,0,1')
+        self.assertEqual(out.strip(), 'busy')
+
     def test_composer_only_accepts_the_current_input_and_no_dialog(self):
         placeholder = '› Ask Codex to do anything'
         footer = '\n\n  ck-native-smoke default · /project\n  ← for agents · ? for shortcuts'

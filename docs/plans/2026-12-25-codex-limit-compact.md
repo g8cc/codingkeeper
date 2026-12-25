@@ -23,6 +23,10 @@ CodingKeeper 受管 Codex TUI 收到明确会话限轮事件时，在当前线�
 | 源码状态 / 环境 | 命令或用户步骤 | 结果与证据 |
 |---|---|---|
 | 续接时的工作区 | `python3 tests/turn-limit-audit.py` | 23/24；失败回退测试误把控制命令算作第三笔 worker 用量结算。修正断言后 24/24 通过。 |
+| 2026-12-26 Xingchi 真实 TUI 回显 | 100 轮触顶后检查 composer | 实际 Codex TUI 在空 composer 下绘制横线，并在 footer 保留上一条 `TASK_RESULT: DONE` 摘要；旧检测因要求 prompt 下方为空行而误判 busy，未发送 `/compact`。 |
+| 2026-12-26 修复后 | `python3 -m unittest tests/turn-limit-audit.py` | 28/28 通过，新增真实 footer/rule 布局回归及非横线草稿拒绝回归。 |
+| 2026-12-26 修复后 | `tests/run-all --suite turn-limit` | PASS；28 项，0 FAIL。 |
+| 2026-12-26 修复后 | `tests/run-all --profile full --keep-artifacts --report /private/tmp/ck-full-report-20261226.json` | ALL STAGES PASS；turn-limit 28/28、provider-supervisor 55/55。Swift 工具链 SKIP、watchdog-deploy 2 项 SKIP、keys 真回合离线跳过；其余阶段通过。 |
 | 新增复现，修复前 | `python3 -m unittest tests/turn-limit-audit.py -k compaction` | 2/3；重投仍触顶时实际发送 `/compact` → `/compact`，预期 `/compact` → `/new`。 |
 | 首次全量 | `tests/run-all --profile full` | 64 PASS、1 FAIL、1 PASS WITH SKIPS、1 REPORT；`provider-supervisor` 的 dead observer 重连超时，报告 `/private/tmp/ck-tests-dyclkk5o/report.json`。随后单独复跑该用例通过。 |
 | 修复后局部复跑 | `python3 -m unittest tests/turn-limit-audit.py -k compaction` | 3/3：再次触顶走 `/new`；压缩结果不明且输入框仍忙时暂停；`/compact` 控制命令无额外 worker 结算。 |
@@ -31,4 +35,4 @@ CodingKeeper 受管 Codex TUI 收到明确会话限轮事件时，在当前线�
 
 ## 交接与未解决项
 
-SKIP：Swift 工具链探针失败，Swift 类型检查未覆盖；watchdog-deploy 有 2 项因本机未部署运行副本/launchd 而跳过。keys 阶段报告 dsh 真回合跳过（离线报告）。离线夹具不能证明星驰中转站实际允许 compact 后继续，仍需真实受管 Codex TUI 验证。未运行安装或发布流程。
+SKIP：Swift 工具链探针失败，Swift 类型检查未覆盖；watchdog-deploy 有 2 项因本机未部署运行副本/launchd 而跳过。keys 阶段报告 dsh 真回合跳过（离线报告）。本次真实 Xingchi 验证已确认 100 轮限轮界面布局并修复误判；仍未在修复后再次消耗完整 100 轮进行上游压缩续接验收，故 `/compact` 的真实上游可用性仍属未验证。未运行安装或发布流程。
