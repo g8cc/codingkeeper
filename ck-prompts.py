@@ -22,7 +22,7 @@ packs = importlib.util.module_from_spec(pack_spec)
 pack_spec.loader.exec_module(packs)
 
 CUSTOM_LIMIT = 128
-CATALOG_LIMIT = 512
+CATALOG_LIMIT = leaf.FUEL_CATALOG_LIMIT
 
 # Each recipe has a concrete search scope and asks for demonstrated fixes.
 BUILTINS = {
@@ -75,22 +75,11 @@ BUILTINS.update({
     'experiment-design': ('产品假设与验证', '针对有现有证据的产品假设明确用户、差距、候选、成本和可判失败的验证。实现可逆的本地原型或评测，记录结果与局限；没有用户数据不宣称转化或留存提升，业务选择提决策。'),
 })
 
-CONTRACT = ('每轮围绕一个真实用户目标交付一张改进工单。先读项目约定、产品定位、已有改动、测试与队列，'
-            '确认适用性、当前差距、用户或商业收益和可判失败的验收；同一根因不重复开工。'
-            '对每个与用户可见流程有关的方向，检查新手用户能否从项目现有入口独立完成首个有用结果；'
-            '若发现与本轮相关的具体阻碍，补最小的分步操作、预期反馈和安全恢复路径，并在干净环境或本地模拟中验证。'
-            '纯后台改动、没有实际新手路径或缺少证据时注明不适用；不为凑任务新增 UI/教程、不重复提示，也不编造需求。'
-            '保留既有用户改动，在当前项目已授权范围内自主实现可逆的产品、体验和工程改进。'
-            'bug 先复现再修复并补回归，运行适当实际检查；测试绿不等于用户目标已实现。'
-            '不编造用户反馈、需求、指标、收入或验证结果，不为继续运行制造无价值的改动。'
-            '额度失败、时段中断和交互让位不是任务完成或无事可做，应保留当前燃料供下一次续做。'
-            '涉及价格、产品方向、生产权限、对外沟通、部署或发布的取舍，使用 ck propose --file <决策稿> '
-            '写入 review-needed；包含稳定ID、证据、候选、推荐、收益、代价与验收。'
-            '不因一个待决策事项把整个项目 BLOCKED，先完成独立可做的部分，继续其他燃料。'
-            '领域包以现有能力为依据，启用只调整燃料，不代表授权新增业务；同一个 DECISION- ID不得重复提案。'
-            '不要直接改写 ready/done 或自行验收；若有代码改动按项目规范小步提交。'
-            '最终消息包含一行 证据: <实际依据>，最后一行 TASK_RESULT: DONE；无可证明改进则 '
-            'TASK_RESULT: DONE (idle)。只有当前工作确实无法继续且无独立成果时才 TASK_RESULT: BLOCKED: 原因。')
+CONTRACT = ('围绕一个真实用户目标，核对项目定位、约定、已有改动、队列和测试。指出当前差距、受影响的人、收益和失败判据。最多比较三个候选，按用户影响和证据最多选一项。同根因只做一次，已有实现优先补验。无差距不改文件。\n'
+            '在授权内做最小可逆改进，保留用户工作。缺陷先用失败回归复现，再修复并验证相邻路径。按项目规范提交，不推送、不自行验收、不改 ready/done。\n'
+            '涉及用户流程时，检查新手用户能否从项目现有入口独立完成首个有用结果。遇到阻碍只补必要的分步操作、预期反馈和安全恢复，用干净环境或本地模拟重走。不适用时说明原因，不强加教程或 UI。\n'
+            '不编造需求、反馈、指标、收入或验证。领域包须有已有能力依据，不扩大授权。价格、产品方向、生产权限、对外沟通、部署或发布需人决定。查重后用 ck propose --file 提交含稳定 DECISION- ID、证据、选项、推荐、收益、代价与验收的决策稿，继续独立工作。\n'
+            '额度、时段或交互中断保留进度。回复用单独一行以“证据: ”开头，写实际操作、前后结果或无差距依据，注明未验证项。最后一行只选一种，改进完成用 TASK_RESULT: DONE，无可证改进用 TASK_RESULT: DONE (idle)，确实无法继续且无独立成果才用 TASK_RESULT: BLOCKED: 具体原因。')
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 LIMIT = 60 * 1024
 
@@ -220,27 +209,7 @@ def catalog_signature(prompts):
     return leaf.digest(leaf.encode([list(prompts.items()), CONTRACT]))
 
 
-def read_cursor():
-    path = leaf.STATE / 'burn-cursor.json'
-    if not path.exists() and not path.is_symlink():
-        return None
-    value = json.loads(bounded(path))
-    position = value.get('next') if isinstance(value, dict) else None
-    if type(position) is not int or not 0 <= position <= 2**63:
-        raise ValueError('invalid burn cursor; inspect burn-cursor.json')
-    for key in ('catalog', 'checked_catalog'):
-        if key in value and (not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key])):
-            raise ValueError('invalid burn cursor catalog signature')
-    pending = value.get('pending')
-    if pending is not None:
-        if (not isinstance(pending, dict) or not NAME.fullmatch(str(pending.get('id', '')))
-                or not isinstance(pending.get('token'), str) or not re.fullmatch(r'[0-9a-f]{32}', pending['token'])
-                or type(pending.get('next')) is not int or not 0 <= pending['next'] <= CATALOG_LIMIT):
-            raise ValueError('invalid pending fuel; inspect burn-cursor.json')
-    completed = value.get('completed')
-    if completed is not None and (not isinstance(completed, str) or not re.fullmatch(r'[0-9a-f]{32}', completed)):
-        raise ValueError('invalid completed fuel token')
-    return value
+read_cursor = leaf.read_fuel_cursor
 
 
 def render(ident, prompts):
@@ -258,7 +227,10 @@ def next_prompt(reserve=False):
         keys = list(prompts)
         value = read_cursor() or {'next': 0}
         position = value['next']
+        if (leaf.STATE / 'acceptance.pending.json').exists():
+            raise ValueError('recover pending acceptance before advancing fuel')
         if value.get('catalog', signature) != signature:
+            leaf.check_fuel_change()
             position = 0
             value = {key: item for key, item in value.items() if key != 'pending'}
         pending = value.get('pending')
@@ -288,15 +260,10 @@ def complete_prompt(token):
     if not re.fullmatch(r'[0-9a-f]{32}', token):
         raise ValueError('invalid fuel completion token')
     def complete():
-        value = read_cursor()
-        if value and value.get('completed') == token:
-            return
-        pending = value.get('pending') if value else None
-        if not pending or pending['token'] != token:
-            raise ValueError('fuel completion does not match the pending direction')
-        after = {key: item for key, item in value.items() if key != 'pending'}
-        after.update(next=pending['next'], completed=token)
-        leaf.atomic(leaf.STATE / 'burn-cursor.json', leaf.encode(after))
+        active = leaf.active_fuel()
+        if active and active.get('fuel', {}).get('token') == token:
+            raise ValueError('active fuel must finish through the runner')
+        leaf.settle_fuel({'token': token})
     leaf.locked(complete)
 
 

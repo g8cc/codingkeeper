@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -71,6 +72,8 @@ class BurnRuntimeAudit(unittest.TestCase):
             ('证据:', False),
             ('**证据**： **', False),
             ('证据: <依据>', False),
+            ('证据: <实际依据>', False),
+            ('- **证据：** `<实际依据>` — 写出结果', False),
             ('**证据**： <依据> — 请填入测试结果', False),
             ('没有证据: 随便改了格式', False),
             ('TASK_RESULT: DONE', False),
@@ -293,6 +296,21 @@ loop_cleanup
                                      {'pid': 1, 'token': 'replacement'})
                     (self.state / 'runner.owner').unlink()
                 (self.state / 'loop.pid').unlink(missing_ok=True)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process identity probe')
+    def test_owner_probe_stall_does_not_kill_live_review_group(self):
+        registry = self.state / '.review-groups.stall'
+        registry.mkdir()
+        ps = self.world / 'ps'
+        ps.write_text('#!/bin/sh\nif [ -e stall ]; then exec sleep 9; fi\nexec /bin/ps "$@"\n')
+        ps.chmod(0o755)
+        result = subprocess.run([sys.executable, str(ROOT / 'ck-review-process.py'), 'launch',
+                                 str(registry), 'test', '/bin/sh', '-c', 'touch stall; sleep 5; echo completed'],
+                                cwd=self.world, env=dict(self.env, CK_PROCESS_OWNER_PID=str(os.getpid()),
+                                PATH=str(self.world) + os.pathsep + self.env['PATH']),
+                                timeout=14, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'completed')
 
     def test_owner_crash_preserves_live_sibling_registration(self):
         directory = self.state / '.review-groups.shared'

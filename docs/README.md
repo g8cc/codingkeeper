@@ -35,6 +35,7 @@ tests/run-all --profile full --keep-artifacts --report /private/tmp/ck-report.js
 
 | 日期 / 专题 | 范围 |
 |---|---|
+| [2026-12-13 改进燃料审查](plans/2026-12-13-fuel-review.md) | 真实验收分布、隔离复现、任务规划与产品体验 Prompt 样例 |
 | [2026-11-15 执行质量](AUDIT-EXECUTION-QUALITY-2026-11-15.md) | 历史 receipt、用户流程、候选保留与产品门禁漏跑 |
 | [2026-11-15 harness 与文档交付](plans/2026-11-15-harness-docs.md) | 本轮范围、回归与验证记录 |
 | [2026-11-12 领域扩展](AUDIT-FUEL-EXTENSION-2026-11-12.md) | 17 包、85 类、容量与轮转 |

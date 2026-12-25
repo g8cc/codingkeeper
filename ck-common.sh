@@ -79,6 +79,29 @@ ck_run_check() {  # Manual halt and live human interaction precede clock policy
     ck_window_check
 }
 
+# Validate both halves of an automatic keyboard write. Never infer disconnect
+# from a failed capture or an ordinary pending thread/start during startup.
+ck_codex_screen_ready() {
+    local pane="$1" screen="$2" owner="" rc=0 binding=".codingkeeper/session-${1#%}.json"
+    [ ! -e .codingkeeper/loop.halt ] && [ ! -L .codingkeeper/loop.halt ] || return 1
+    if [ -e "$binding" ] || [ -L "$binding" ]; then
+        owner="$(tmux show-option -p -v -t "$pane" @codexc_owner 2>/dev/null)" || return 1
+    elif ! [[ "$screen" =~ [Rr][Ee][Cc][Oo][Nn][Nn][Ee][Cc][Tt]|[Uu][Nn][Aa][Vv][Aa][Ii][Ll][Aa][Bb][Ll][Ee] ]]; then
+        return 0
+    fi
+    printf '%s\n' "$screen" | python3 "$CK_COMMON_DIR/ck-session.py" check-input "$pane" "$owner" "${CK_PROVIDER_GENERATION:-}" || rc=$?
+    if [ "$rc" = 2 ]; then
+        python3 "$CK_COMMON_DIR/ck-leaf.py" halt-transport || return 1
+    fi
+    [ "$rc" = 0 ] && [ ! -e .codingkeeper/loop.halt ]
+}
+
+ck_codex_input_ready() {
+    local screen
+    screen="$(tmux capture-pane -p -t "$1" 2>/dev/null)" || return 1
+    ck_codex_screen_ready "$1" "$screen"
+}
+
 normalize_uint() {
     local name="$1" value="$2" fallback="$3" minimum="$4" maximum="$5" number
     case "$value" in
@@ -250,6 +273,8 @@ def settle_status():
     # An empty queue already published its final idle state. Keep that
     # outcome while clearing unfinished work/waiting snapshots on exit.
     phase = "idle" if value.get("phase") == "idle" and value.get("active") is False else "stopped"
+    if value.get("phase") == "waiting_transport" and os.path.exists(os.path.join(state, "loop.halt")):
+        phase = "waiting_transport"
     value.update(active=False, phase=phase, next_run_at=0,
                  parked=os.path.exists(os.path.join(state, "loop.halt")),
                  ts=int(time.time()))
@@ -290,6 +315,39 @@ queue_mark_done() {  # compatibility API; runners use leaf_accept transaction
     python3 "$CK_COMMON_DIR/ck-leaf.py" mark "$1" "$2"
 }
 
+session_handoff_prompt() {  # Original task plus the exact interrupted repair, if any.
+    local goal="${task:-}" feedback="$1"
+    [ "${task_kind:-}" != idle ] || goal="${BURN_PROMPT:-}"
+    [ "${2:-worker}" = repair ] || goal=""
+    printf '%s%s%s' "[CodingKeeper 会话续接] 沿用当前工单和已有改动。先核对 git status、当前实现与 .codingkeeper/evidence/${CODEXC_LEAF_EVIDENCE_DIR##*/}/baseline.json，不重复已完成操作，不撤销用户修改。" "${goal:+原目标 $goal 。当前步骤 }" "$feedback"
+}
+
+session_rollover_reserve() {
+    [ "${CODEXC_SESSION_ROLLOVER:-1}" = 1 ] && [ "${CODEXC_PROVIDER_RECOVERY:-1}" = 1 ] || return 1
+    [ -n "${CODEXC_LEAF_EVIDENCE_DIR:-}" ] && ck_run_check || return 1
+    python3 "$CK_COMMON_DIR/ck-leaf.py" rollover "$CODEXC_LEAF_EVIDENCE_DIR" "$1" "${2:-}"
+}
+
+turn_has_evidence() {  # $1=回合输出文件 — idle 纪律: 改动必须带 '证据:' 行 (中英冒号都收)
+    [ -f "$1" ] || return 1
+    # Workers commonly emphasize the label as **证据**：. Formatting is not
+    # missing evidence; empty labels and echoed prompt templates still fail.
+    python3 - "$1" <<'PYEVIDENCE'
+import re
+import sys
+
+label = re.compile(r'^\s*(?:[-+*]\s+|#{1,6}\s+)?[*_`]*证据[*_`]*\s*[:：](.*)$')
+with open(sys.argv[1], encoding='utf-8', errors='replace') as source:
+    for line in source:
+        match = label.match(line)
+        if match:
+            evidence = match[1].strip(' \t\r\n*_`')
+            if evidence and not re.match(r'<\s*(?:实际)?依据\s*>', evidence):
+                sys.exit(0)
+sys.exit(1)
+PYEVIDENCE
+}
+
 burn_rotating() {
     [ "${CODEXC_PROMPT_ROTATION:-1}" != 0 ] && [ "$IDLE_PROMPT" = "$IDLE_PROMPT_DEFAULT" ]
 }
@@ -308,7 +366,14 @@ burn_exhaust() {
 burn_prompt_prepare() {
     BURN_PROMPT="$IDLE_PROMPT"; BURN_PROMPT_ID=custom; BURN_PROMPT_TOKEN=""
     BURN_NOOP_LIMIT="$CODEXC_IDLE_PARK"
-    burn_rotating || return 0
+    if ! burn_rotating; then
+        BURN_PROMPT="$IDLE_PROMPT 本轮有改动时请单列一行 证据: 写出实际操作与结果。"
+        case "$IDLE_PROMPT" in
+            *'TASK_RESULT: DONE (idle)'*) ;;
+            *) BURN_PROMPT="$BURN_PROMPT 无可证改进不修改文件，以 TASK_RESULT: DONE (idle) 结尾。" ;;
+        esac
+        return 0
+    fi
     local answer count encoded extra
     answer="$(python3 "$CK_COMMON_DIR/ck-prompts.py" next --reserve --format tsv)" || return 1
     IFS="$TAB" read -r BURN_PROMPT_ID count encoded BURN_PROMPT_TOKEN extra <<< "$answer"
@@ -321,23 +386,27 @@ burn_prompt_prepare() {
     return 0
 }
 
-burn_prompt_complete() {
-    burn_rotating || return 0
-    [ -n "${BURN_PROMPT_TOKEN:-}" ] || return 1
-    python3 "$CK_COMMON_DIR/ck-prompts.py" complete "$BURN_PROMPT_TOKEN" >/dev/null
+burn_prompt_complete() {  # No-change close only. Accepted turns settle inside the receipt transaction.
+    [ -n "${CODEXC_LEAF_EVIDENCE_DIR:-}" ] || return 1
+    python3 "$CK_COMMON_DIR/ck-leaf.py" noop "$CODEXC_LEAF_EVIDENCE_DIR"
 }
 
 leaf_begin() {
-    CODEXC_LEAF_EVIDENCE_DIR="$(python3 "$CK_COMMON_DIR/ck-leaf.py" begin "$1")" || return 1
-    export CODEXC_LEAF_EVIDENCE_DIR
-    if [ -z "$1" ] && [ -n "${BURN_PROMPT:-}" ]; then
-        printf '%s' "$BURN_PROMPT" > "$CODEXC_LEAF_EVIDENCE_DIR/goal.txt" || return 1
+    if [ -z "$1" ]; then
+        CODEXC_LEAF_EVIDENCE_DIR="$(printf '%s' "$BURN_PROMPT" | python3 "$CK_COMMON_DIR/ck-leaf.py" begin "" "$BURN_PROMPT_ID" "$BURN_PROMPT_TOKEN")" || return 1
+    else
+        CODEXC_LEAF_EVIDENCE_DIR="$(python3 "$CK_COMMON_DIR/ck-leaf.py" begin "$1")" || return 1
     fi
+    export CODEXC_LEAF_EVIDENCE_DIR
 }
 
 leaf_candidate() {
     [ -n "${CODEXC_LEAF_EVIDENCE_DIR:-}" ] || return 1
-    python3 "$CK_COMMON_DIR/ck-leaf.py" candidate "$CODEXC_LEAF_EVIDENCE_DIR" || return 1
+    if [ "${1:-}" = recheck ]; then
+        leaf_verify || return 1
+    else
+        python3 "$CK_COMMON_DIR/ck-leaf.py" candidate "$CODEXC_LEAF_EVIDENCE_DIR" || return 1
+    fi
     CODEXC_LEAF_BASE_HEAD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("head") or "")' "$CODEXC_LEAF_EVIDENCE_DIR/baseline.json")" || return 1
     CODEXC_LEAF_CANDIDATE_HEAD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("head") or "")' "$CODEXC_LEAF_EVIDENCE_DIR/candidate.json")" || return 1
     export CODEXC_LEAF_BASE_HEAD CODEXC_LEAF_CANDIDATE_HEAD
@@ -350,7 +419,7 @@ leaf_verify() {
 
 leaf_gate_run() {
     local leaf_rc
-    leaf_candidate || return 126
+    leaf_candidate "${2:-}" || return 126
     : > "$1" || return 126
     gate_run "$1"; leaf_rc=$?
     [ "$leaf_rc" != 125 ] || return 125
@@ -384,6 +453,10 @@ require_gate_check() {
     [ "${CODEXC_REQUIRE_GATE:-0}" = "1" ] || return 0
     if [ ! -f .codingkeeper/gate.sh ]; then
         echo "真实验收 gate 缺失: 请配置 .codingkeeper/gate.sh" >&2
+        return 1
+    fi
+    if grep -q '^# .* gate: 渐进式 — 有测试基建则必须全绿; 否则结构基线通过' .codingkeeper/gate.sh; then
+        echo "旧版渐进式 gate 可能漏测，请核对并改用明确的项目测试命令" >&2
         return 1
     fi
     if grep -qE '^# CK_GATE_PLACEHOLDER=1$|^echo "\(gate placeholder[ :—]' .codingkeeper/gate.sh; then
@@ -488,7 +561,18 @@ PYFINAL
     return "$capture_rc"
 }
 
-review_run() {  # -> decimal / parse-fail / timeout; window-closed returns rc 125
+# The physical project allowlist applies only to the Codex TUI runner. It
+# contains paths, never commands. Other tools keep their configured reviewer.
+review_use_tui() {
+    local projects="$HOME/.codingkeeper/codex-tui-review.projects" project
+    [ "$CK_LANE" = codex-loop ] && [ "${CODEXC_TOOL:-}" = codex ] &&
+        [ -f "$projects" ] && [ ! -L "$projects" ] || return 1
+    project="$(pwd -P)" || return 1
+    case "$project" in *$'\n'*) return 1 ;; esac
+    LC_ALL=C grep -Fqx -e "$project" "$projects"
+}
+
+review_run() {  # decimal, parse-fail, interactive-required, timeout or window-closed (rc 125)
     local out="$2" instrfile="$2.instr" rpid waited=0 rc instr goal="$1" cli_out="" final_out=""
     [ "${task_kind:-}" != idle ] || goal="${BURN_PROMPT:-$1}"
     review_groups_prepare || { printf 'parse-fail'; return 0; }
@@ -500,11 +584,13 @@ review_run() {  # -> decimal / parse-fail / timeout; window-closed returns rc 12
     fi
     instr="你是独立代码审查员, 与实现者是两个互不相干的会话。本任务目标: $goal 。请先用 git status --short 和 git diff HEAD 查看当前仓库的全部未提交改动, 再阅读相关文件。只报告真实的 bug(错误行为/数据损坏/安全问题/明确的逻辑错误), 忽略风格和主观建议。先列出发现的问题(文件:行号 + 一句话说明), 最后一行必须是 BUGS: <数量>; 没有问题就写 无问题 并输出 BUGS: 0。"
     if [ -n "${CODEXC_LEAF_EVIDENCE_DIR:-}" ]; then
-        instr="你是独立验收审查员。本叶目标: $goal 。本叶基线 HEAD=${CODEXC_LEAF_BASE_HEAD:-unborn}；候选 HEAD=${CODEXC_LEAF_CANDIDATE_HEAD:-unborn}。先读取 $CODEXC_LEAF_EVIDENCE_DIR/changes.diff 和 baseline.json/candidate.json；它们给出本叶开工前到本次候选的精确变化（包括 worker 已提交改动，勿只看 git diff HEAD）。按目标检查实现和证据，再阅读相关源文件。只读审查，不修改源码、测试、门禁或队列。只有目标已满足、未发现真实bug才输出 BUGS: 0；否则列出文件:行号及真实问题，最后一行 BUGS: <数量>。"
+        instr="你是独立验收审查员。本叶目标: $goal 。本叶基线 HEAD=${CODEXC_LEAF_BASE_HEAD:-unborn}；候选 HEAD=${CODEXC_LEAF_CANDIDATE_HEAD:-unborn}。先读取 $CODEXC_LEAF_EVIDENCE_DIR/changes.diff 和 baseline.json/candidate.json；它们给出本叶开工前到本次候选的精确变化（包括 worker 已提交改动，勿只看 git diff HEAD）。对照用户目标核对前后结果、证据与必要测试，未执行项不算通过，再阅读相关源文件。只读审查，不修改源码、测试、门禁或队列。只有目标已满足、未发现真实bug才输出 BUGS: 0；否则列出文件:行号及真实问题，最后一行 BUGS: <数量>。"
     fi
     printf '%s' "$instr" > "$instrfile" || { printf 'parse-fail'; return 0; }
     if [ -n "${CODEXC_REVIEW_CMD:-}" ]; then
         command python3 "$CK_COMMON_DIR/ck-review-process.py" launch "$CK_REVIEW_GROUP_DIR" "$CK_REVIEW_GROUP_TOKEN" /bin/bash -c "$CODEXC_REVIEW_CMD" < "$instrfile" > "$out" 2>&1 &
+    elif review_use_tui; then
+        command python3 "$CK_COMMON_DIR/ck-review-process.py" launch "$CK_REVIEW_GROUP_DIR" "$CK_REVIEW_GROUP_TOKEN" python3 "$CK_COMMON_DIR/codexc-review-leaf" --lane codex-tui < "$instrfile" > "$out" 2>&1 &
     else
         cli_out="$out.cli"; final_out="$out.final"
         rm -f "$cli_out" "$final_out"
@@ -548,6 +634,11 @@ review_run() {  # -> decimal / parse-fail / timeout; window-closed returns rc 12
     fi
     if [ "$rc" -ne 0 ]; then
         printf '\n[review exited with status %s]\n' "$rc" >> "$out"
+        case "$rc" in 137|143) printf 'interrupted'; return 0 ;; esac
+        if [ -n "$cli_out" ] && LC_ALL=C grep -Eiq '^ERROR: .*403 Forbidden:.*(仅支持(最新)?交互式官方编程客户端|only supports? interactive (official )?(coding )?clients?)' "$out"; then
+            printf 'interactive-required'
+            return 0
+        fi
         printf 'parse-fail'
         return 0
     fi
@@ -555,7 +646,7 @@ review_run() {  # -> decimal / parse-fail / timeout; window-closed returns rc 12
     parse_bugs "$out"
 }
 
-review_batch() {  # 0=all zero; 1=findings; 2=timeout; 3=unusable; 125=window/stop
+review_batch() {  # 0=all zero; 1=findings; 2=timeout; 3=unusable; 4=client policy; 125=window/stop
     local task="$1" base="$2" count="${3:-$CODEXC_REVIEW_PASS}" i p pids=() rc=0 child_rc b first_bad=""
     : > "$base"
     REVIEW_BATCH_RESULT=0
@@ -575,8 +666,9 @@ review_batch() {  # 0=all zero; 1=findings; 2=timeout; 3=unusable; 125=window/st
         b="$(cat "$base.$i.result" 2>/dev/null)"
         case "$b" in
             window-closed) rc=125; REVIEW_BATCH_RESULT=window-closed ;;
-            timeout) [ "$rc" = 125 ] || { rc=2; REVIEW_BATCH_RESULT=timeout; } ;;
-            parse-fail|''|*[!0-9]*) [ "$rc" = 125 ] || [ "$rc" -eq 2 ] || { rc=3; REVIEW_BATCH_RESULT=parse-fail; } ;;
+            interactive-required) [ "$rc" = 125 ] || { rc=4; REVIEW_BATCH_RESULT=interactive-required; } ;;
+            timeout) [ "$rc" = 125 ] || [ "$rc" = 4 ] || { rc=2; REVIEW_BATCH_RESULT=timeout; } ;;
+            parse-fail|''|*[!0-9]*) [ "$rc" = 125 ] || [ "$rc" = 4 ] || [ "$rc" -eq 2 ] || { rc=3; REVIEW_BATCH_RESULT=parse-fail; } ;;
             0) ;;
             *) [ "$rc" -ne 0 ] || { rc=1; REVIEW_BATCH_RESULT=bugs; } ;;
         esac
@@ -595,7 +687,12 @@ review_collect() {  # Direct call only: command substitution defers TERM traps.
     review_run "$1" "$2" > "$resultfile" &
     review_job=$!
     wait "$review_job"; review_rc=$?
-    REVIEW_RESULT="$(cat "$resultfile")"
+    # A killed collector can leave a partial (even numeric) verdict on disk.
+    case "$review_rc" in
+        0) REVIEW_RESULT="$(cat "$resultfile")" ;;
+        125) REVIEW_RESULT=window-closed ;;
+        137|143) REVIEW_RESULT=interrupted ;;
+    esac
     rm -f "$resultfile"
     return "$review_rc"
 }
@@ -667,6 +764,8 @@ ready = 0
 try:
     spec = importlib.util.spec_from_file_location("leaf", sys.argv[9])
     leaf = importlib.util.module_from_spec(spec); spec.loader.exec_module(leaf)
+    if parked and leaf.transport_parked():
+        sys.exit(0)  # A heartbeat must not replace the latched reason.
     ready = len(leaf.queue_entries(leaf.read_queue(os.path.join(pdir, "queue.md"))))
 except (OSError, ValueError, UnicodeError):
     pass
@@ -764,37 +863,58 @@ detect_test_cmds() {  # 探测项目测试命令 (uv/pytest/npm/bun/pnpm/yarn/go
     return 0
 }
 
-gate_init_write() {  # 生成 .codingkeeper/gate.sh: 探测到命令=真门禁, 否则占位。
-    # 两通道 (codexc-loop / codexc-headless) 共用 — 曾漂移: loop 探测生成,
-    # headless 永远占位, 而 headless 的 require_gate_check 对占位当场停炉,
-    # 无人值守通道永远无法自举 (2026-11-10 可维护性轮实证)。返回 0=已探测。
-    local cmds
-    cmds="$(detect_test_cmds)"
+queue_init_write() {
+    local tmp
+    tmp="$(mktemp .codingkeeper/.queue-XXXXXX)" || return 1
+    cat > "$tmp" <<'EOF' || { rm -f "$tmp"; return 1; }
+# CodingKeeper 任务队列
+只有 ready 内未勾选任务会执行。复核后再将工单移入 ready。保留用户改动，不制造重复测试或空提交。
+
+## ready
+- [ ] CK-FIRST-01 只读验证一条 README 中有成功标志的首次使用路径。
+  在隔离环境中从现有入口操作，记录第一个阻碍或已走通的证据。没有明确路径时说明缺口。
+  对照测试、已有修复与队列，最多推荐一张不重复的工单，写出用户影响、失败对照、验收步骤和依赖。
+  无差距就说明检查范围和重查条件。只在回复中报告，不改代码、队列或真实服务。
+
+## review-needed
+(空)
+
+## done
+(空)
+EOF
+    mv -n "$tmp" .codingkeeper/queue.md || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+}
+
+gate_init_write() {  # 0 real gate, 1 placeholder, 2 write failure. Never replace an existing gate.
+    local cmds tmp c result=0
+    cmds="$(detect_test_cmds)" || return 2
+    tmp="$(mktemp .codingkeeper/.gate-XXXXXX)" || return 2
     if [ -n "$cmds" ]; then
         {
             echo '#!/bin/bash'
-            echo '# 验收门禁: 由 init 自动探测生成 — 请核对是否符合本项目'
-            echo '# 外环只认本脚本的真实退出码; 命令写错会在第一次任务时暴露'
+            echo '# 验收门禁由 init 自动探测生成，请核对测试范围'
             echo 'set -e'
+            echo 'cd "$(dirname "$0")/.."'
             while IFS= read -r c; do
                 [ -n "$c" ] || continue
                 echo "echo \"[gate] $c\""
                 echo "$c"
             done <<< "$cmds"
-        } > ".codingkeeper/gate.sh"
-        chmod +x ".codingkeeper/gate.sh"
-        GATE_INIT_CMDS="$cmds"
-        return 0
-    fi
-    cat > ".codingkeeper/gate.sh" <<'EOF'
+            echo 'echo "[gate] OK"'
+        } > "$tmp" || { rm -f "$tmp"; return 2; }
+    else
+        result=1
+        cat > "$tmp" <<'EOF' || { rm -f "$tmp"; return 2; }
 #!/bin/bash
 # CK_GATE_PLACEHOLDER=1
-# 未探测到测试命令 — 把本项目的真实测试放进来; 外环只认退出码。
-# 示例: set -e; pytest -q --cov-fail-under=80
-echo "(gate placeholder: 未探测到测试命令 — 请编辑本文件)"
-exit 0
+# 未探测到测试命令，请把本项目的真实测试放进来。
+echo "(gate placeholder: 未探测到测试命令，请编辑本文件)" >&2
+exit 1
 EOF
-    chmod +x ".codingkeeper/gate.sh"
-    GATE_INIT_CMDS=""
-    return 1
+    fi
+    chmod +x "$tmp" && mv -n "$tmp" .codingkeeper/gate.sh || { rm -f "$tmp"; return 2; }
+    rm -f "$tmp"
+    GATE_INIT_CMDS="$cmds"
+    return "$result"
 }

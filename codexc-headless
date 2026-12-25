@@ -250,13 +250,15 @@ headless_provider_fingerprint() {
 headless_provider_error() {
     # Our adapters already classify the CLI's failed turn. Task text mentioning
     # network.py or a test timeout is not evidence of an upstream failure.
-    python3 - "$1" <<'PYPROVIDER_ERROR'
+    python3 - "$1" "${2:-provider}" <<'PYPROVIDER_ERROR'
 import os, re, stat, sys
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as source:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
             raise SystemExit(1)
+        if sys.argv[2] == 'session_limit':
+            raise SystemExit(0 if source.read(64) in (b'CK_ERROR_CLASS: session_limit\n', b'CK_ERROR_CLASS: session_limit') else 1)
         source.seek(max(0, os.fstat(source.fileno()).st_size - 65536))
         lines = source.read(65536).decode('utf-8', 'replace').splitlines()
 except OSError:
@@ -307,7 +309,7 @@ headless_turn() {  # shared by worker, gate repair and review repair
     # The caller's third argument is the adapter reload flag; fourth is the
     # accounting phase. Treating the reload flag (0/1) as phase silently
     # blocked every request once the usage ledger was enabled.
-    local phase="${4:-worker}" usage_phase="${4:-worker}"
+    local phase="${4:-worker}" usage_phase="${4:-worker}" request="$1" before_session="" retired_session=""
     local tool fingerprint="" next="" seen="" session="" current_session rc changed=0
     local wait_phase="" text next_at=0 transient=0 retry_at=0 now reloading=0 selections="|"
     tool="$(headless_provider_tool)" || tool=headless
@@ -321,8 +323,33 @@ headless_turn() {  # shared by worker, gate repair and review repair
         # `phase` is also used for transient waiting status below. Provider
         # recovery retries must retain the cost/budget phase of the request
         # (worker/repair/review), not the temporary UI phase.
-        headless_turn_once "$1" "$2" "$reloading" "$usage_phase"; rc=$?
+        if [ "$tool" != headless ]; then
+            before_session="$(headless_provider_session "$tool")" || before_session=""
+        fi
+        headless_turn_once "$request" "$2" "$reloading" "$usage_phase"; rc=$?
+        if [ -n "$retired_session" ] && [ "$rc" != 125 ]; then
+            current_session="$(headless_provider_session "$tool")" || current_session=""
+            if [ "$rc" -ne 0 ] || [ -z "$current_session" ] || [ "$retired_session" = "$current_session" ]; then
+                log "session turn limit: replacement conversation failed or could not be verified"
+                # headless_turn_once has already archived the actual response.
+                printf 'CK_ERROR_CLASS: session_limit\n' > "$2"
+                return 1
+            fi
+        fi
         [ "$rc" -ne 0 ] && [ "$rc" != 124 ] && [ "$rc" != 125 ] || return "$rc"
+        if [ "$tool" != headless ] && headless_provider_error "$2" session_limit; then
+            # Only the exact bundled adapters can retire a verified project pointer.
+            # A just-created thread hitting the same cap has no prior identity to resume.
+            if [ -z "$before_session" ] || ! session_rollover_reserve "$tool" "$before_session"; then
+                return "$rc"
+            fi
+            log "session turn limit: resuming current $usage_phase in a new $tool conversation"
+            headless_wait_status "会话轮次已满，正在新会话续接当前工单" waiting_provider 0
+            retired_session="$before_session"
+            request="$(session_handoff_prompt "$1" "$usage_phase")"
+            session=""; reloading=0
+            continue
+        fi
         [ "$CODEXC_PROVIDER_RECOVERY" = 1 ] && [ -n "$fingerprint" ] || return "$rc"
         headless_provider_error "$2" || return "$rc"
         current_session="$(headless_provider_session "$tool")" || return "$rc"
@@ -437,6 +464,10 @@ headless_repair_turn() {
             headless_resume_stage || return 1
             continue
         fi
+        if [ "$repair_rc" -ne 0 ] && headless_provider_error "$repair_out" session_limit; then
+            park "会话轮次已满，修复现场已保留，请核对会话后再恢复" "session turn limit"
+            return 1
+        fi
         if [ "$repair_rc" -ne 0 ] && grep -q '^CK_ERROR_CLASS: quota' "$repair_out" 2>/dev/null; then
             headless_quota_pause "$repair_out"
             headless_resume_stage || return 1
@@ -452,6 +483,10 @@ headless_repair_turn() {
         fi
         repair_marker="$(result_marker "$repair_out")"
         if [ "$repair_rc" -eq 0 ] && [ "$repair_marker" = DONE ]; then
+            if [ "${task_kind:-}" = idle ] && ! turn_has_evidence "$repair_out"; then
+                park "修复结果缺少证据，已保留改动，请核对本轮工作" "idle change missing evidence; work preserved"
+                return 1
+            fi
             return 0
         fi
         if [ "$repair_rc" -eq 0 ] && [ "$repair_marker" = BLOCKED ]; then
@@ -492,26 +527,6 @@ headless_wait_status() {  # text phase next-run epoch [active]
     local tool=headless active="${4:-0}"
     case "${CODEXC_HEADLESS_CMD:-}" in *zcode-worker*) tool=zcode ;; *dsh-worker*) tool=dsh ;; esac
     status_write "$1" "$tool" "$active" 0 "$2" "${3:-0}"
-}
-
-turn_has_evidence() {  # $1=回合输出文件 — idle 纪律: 改动必须带 '证据:' 行 (中英冒号都收)
-    [ -f "$1" ] || return 1
-    # Workers commonly emphasize the label as **证据**：. Formatting is not
-    # missing evidence; empty labels and echoed prompt templates still fail.
-    python3 - "$1" <<'PYEVIDENCE'
-import re
-import sys
-
-label = re.compile(r'^\s*(?:[-+*]\s+|#{1,6}\s+)?[*_`]*证据[*_`]*\s*[:：](.*)$')
-with open(sys.argv[1], encoding='utf-8', errors='replace') as source:
-    for line in source:
-        match = label.match(line)
-        if match:
-            evidence = match[1].strip().strip('*_`').strip()
-            if evidence and not evidence.startswith('<依据>'):
-                sys.exit(0)
-sys.exit(1)
-PYEVIDENCE
 }
 
 headless_wait_ready() {
@@ -786,12 +801,7 @@ run_runner() {
                 park "燃料库或轮换状态无效 — 请检查 prompts 和 burn-cursor.json" "invalid prompt fuel"
                 continue
             fi
-            prompt="$BURN_PROMPT
-
-[idle 纪律] 只做有依据的产品、用户或工程改进。若本轮有改动, 最终回复必须包含一行 '证据: <依据>' —
-依据 = 失败的测试名 / 可复现的缺陷步骤 / 覆盖缺口或基准的具体数字 / 可指认的产品流程缺口、用户阻碍或成本依据。
-无证据的风格改动、重命名、文件搬移、猜测性重构一律不做。本轮若无可证明的问题:
-不改动任何文件, 回复说明无可证问题并以 TASK_RESULT: DONE 结尾。"
+            prompt="$BURN_PROMPT"
             task="(idle 持续改进: $BURN_PROMPT_ID)"
         else
             empty_logged=0
@@ -834,6 +844,10 @@ run_runner() {
         marker="$(result_marker "$outfile")"
         [ "$rc" -eq 0 ] || marker=none
         if [ "$marker" = "none" ]; then
+            if [ "$rc" -ne 0 ] && headless_provider_error "$outfile" session_limit; then
+                park "会话轮次已满，工单已保留，请核对会话后再恢复" "session turn limit"
+                continue
+            fi
             # worker 错误分类 (CK_ERROR_CLASS 行, zcode worker 输出): 按类决策
             if grep -q '^CK_ERROR_CLASS: auth' "$outfile" 2>/dev/null; then
                 park "循环挂起: worker 凭证失效 (auth) — 请人工处理" "worker auth failure"
@@ -909,7 +923,7 @@ run_runner() {
             fi
             banner_set "🔧 gate 修复中 (第 $gate_rounds/$CODEXC_GATE_RETRIES 轮) — $task"
             log "gate failed (round $gate_rounds/$CODEXC_GATE_RETRIES) rc=$rc"
-            prompt="[codexc-headless] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请修复后以 TASK_RESULT: DONE 结尾"
+            prompt="[codexc-headless] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请核对本工单 evidence 中的完整日志，修复后单列一行 证据: 写出复验结果，末行以 TASK_RESULT: DONE 结尾"
             headless_repair_turn "$prompt" "$outfile" gate || continue
             headless_gate_run "$gate_out"; rc=$?
             [ "$rc" != 125 ] || continue
@@ -946,6 +960,7 @@ run_runner() {
                     0) bugs=0 ;;
                     1) bugs=1 ;;
                     2) bugs=timeout ;;
+                    4) bugs=interactive-required ;;
                     *) bugs=parse-fail ;;
                 esac
             else
@@ -963,6 +978,9 @@ run_runner() {
                 continue
             fi
             case "$bugs" in
+                interactive-required)
+                    park "循环挂起: 服务商拒绝非交互审查 (403)，请配置支持的审查入口" "review requires interactive client"
+                    break ;;
                 timeout)
                     park "循环挂起: 审查超时 (${CODEXC_REVIEW_TIMEOUT}s) — $task" "review timed out (tail: $(review_tail "$review_out"))"
                     break ;;
@@ -984,7 +1002,7 @@ run_runner() {
             if [ "$bugs" -gt 0 ]; then
                 zero_streak=0
                 log "review found bugs — feeding back ($review_rounds/$CODEXC_REVIEW_ROUNDS reviews used)"
-                prompt="[codexc-headless] 独立审查发现问题: $(review_tail "$review_out") —— 请修复后以 TASK_RESULT: DONE 结尾"
+                prompt="[codexc-headless] 独立审查发现问题: $(review_tail "$review_out") —— 请核对本工单 evidence 中的完整日志，修复后单列一行 证据: 写出复验结果，末行以 TASK_RESULT: DONE 结尾"
                 headless_repair_turn "$prompt" "$outfile" review || break
                 headless_gate_run "$gate_out"; rc=$?
                 [ "$rc" != 125 ] || break
@@ -1005,7 +1023,7 @@ run_runner() {
                             break
                         fi
                         log "post-review gate failed rc=$rc — 喂回修复回合 ($((gate_fix_streak + 1))/$CODEXC_GATE_RETRIES)"
-                        gate_prompt="[codexc-headless] 审查修复后 gate 未通过: $(gate_tail "$gate_out") —— 请修复后以 TASK_RESULT: DONE 结尾"
+                        gate_prompt="[codexc-headless] 审查修复后 gate 未通过: $(gate_tail "$gate_out") —— 请核对本工单 evidence 中的完整日志，修复后单列一行 证据: 写出复验结果，末行以 TASK_RESULT: DONE 结尾"
                         if ! headless_repair_turn "$gate_prompt" "$outfile" gate; then
                             gate_stop=1
                             break
@@ -1037,9 +1055,6 @@ run_runner() {
             if ! leaf_accept "$task_b64" "accepted after $review_rounds review round(s), gate retries $gate_rounds"; then
                 park "验收事务无法提交，任务保留待处理 — $task" "acceptance transaction failed"
                 break
-            fi
-            if [ "$task_kind" = idle ]; then
-                burn_prompt_complete || { park "已验收，但燃料进度无法保存" "accepted fuel completion failed"; break; }
             fi
             notify "任务通过验收: $task"
             banner_set "✅ 已验收: $task ｜ 燃烧继续"
@@ -1086,19 +1101,8 @@ cmd_init() {
     mkdir -p ".codingkeeper"
     [ -f ".codingkeeper/.gitignore" ] || { printf '.hl-*\nloop.pid\nrunner.lock\nrunner.owner\n.status-*\n.queue-*\n.runner-*\n' > ".codingkeeper/.gitignore"; echo "  created .codingkeeper/.gitignore"; }
     if [ ! -f ".codingkeeper/queue.md" ]; then
-        cat > ".codingkeeper/queue.md" <<'EOF'
-# codexc 任务队列 — codexc-headless 从 ## ready 顶部开始投喂
-
-## ready
-- [ ] 通读本仓库, 理解项目结构与现有测试; 然后在 ## review-needed 分区列出 3 个最有价值的改进任务
-
-## review-needed
-(空)
-
-## done
-(空)
-EOF
-        echo "  created .codingkeeper/queue.md"
+        queue_init_write || return 1
+        echo "  created .codingkeeper/queue.md (引导任务会验证一条首次使用路径)"
     fi
     if [ ! -f ".codingkeeper/gate.sh" ]; then
         # 门禁生成走 ck-common 共享语义 (gate_init_write) — 曾漂移: 本通道永远
@@ -1107,6 +1111,7 @@ EOF
             echo "  created .codingkeeper/gate.sh (探测到测试命令:)"
             while IFS= read -r c; do [ -n "$c" ] && echo "    $c"; done <<< "$GATE_INIT_CMDS"
         else
+            [ "$?" = 1 ] || return 1
             echo "  created .codingkeeper/gate.sh (placeholder — 放入真实测试命令)"
         fi
     fi
@@ -1428,12 +1433,18 @@ for project in projects:
     live = alive(state / "loop.pid") or alive(state / "watcher.pid")
     try: fresh = 0 <= time.time() - float(snapshot.get("ts", 0)) <= 120
     except (TypeError, ValueError, OverflowError): fresh = False
-    waiting = snapshot.get("phase") in ("waiting_window", "waiting_quota", "waiting_interaction", "waiting_provider", "backoff", "waiting_fuel") and live and fresh
+    wait_labels = {"waiting_window": "等待时段", "waiting_quota": "等待配额", "waiting_interaction": "用户交互让位",
+                   "waiting_transport": "等待本地重连", "waiting_provider": "等待上游切换", "backoff": "等待重试", "waiting_fuel": "等待燃料"}
+    phase = snapshot.get("phase")
+    was_waiting = isinstance(phase, str) and phase in wait_labels
+    waiting = was_waiting and live and fresh
     running = live and fresh and snapshot.get("active") is True and not waiting
     if parked:
         icon, label = "⏸", "已挂起"
     elif waiting:
-        icon, label = "◷", {"waiting_window": "等待时段", "waiting_quota": "等待配额", "waiting_interaction": "用户交互让位", "waiting_provider": "等待上游切换", "backoff": "等待重试", "waiting_fuel": "等待燃料"}[snapshot["phase"]]
+        icon, label = "◷", wait_labels[phase]
+    elif was_waiting or (not fresh and snapshot.get("active") is True):
+        icon, label = "?", "状态待确认"
     else:
         icon, label = ("🔥", "任务执行中") if running else ("·", "空闲")
     ready = done = 0
@@ -1444,7 +1455,10 @@ for project in projects:
         pass
     journal = read(state / "journal", tail=True).splitlines()
     last = journal[-1].split(" | ")[1] if journal and " | " in journal[-1] else "(无验收)"
-    task = snapshot.get("task") if running or parked or waiting else None
+    task = snapshot.get("task") if running or waiting else None
+    if parked:
+        reason = read(state / "loop.halt", 65536).strip()
+        task = leaf.halt_guidance(reason) or "请核对 loop.halt 和当前工单"
     print(f"{icon:<4} {name:<20} {label:<8} {str(ready)+'/'+str(done):>7}  {clean(task or last, 40)}")
 PYSTATUS
 }

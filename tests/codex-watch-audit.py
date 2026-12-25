@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import signal
 import subprocess
@@ -13,6 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = (ROOT / 'codexc').read_text().split('# ---- internal: standalone watcher entry')[0]
 LOOP = (ROOT / 'codexc-loop').read_text().split('# ---- dispatch')[0]
+LATEST_MAIN = runpy.run_path(str(ROOT / 'ck-watcher.py'))['latest_main_codex_rollout']
 
 
 class CodexDiscoveryTests(unittest.TestCase):
@@ -34,8 +36,16 @@ class CodexDiscoveryTests(unittest.TestCase):
         binaries.mkdir()
         self.open_file_fixture = self.world / 'open-files'
         self.open_file_fixture.write_text('n' + str(self.parent) + '\n')
+        # The loop invokes both programs via Python, outside the Bash stubs.
+        # Only a descendant of the fake pane owns the fixture's open files.
+        ps = binaries / 'ps'
+        ps.write_text('#!/bin/sh\n[ "$*" = "-axo pid=,ppid=" ] || exit 1\n'
+                      'echo "999999998 999999999"\nexit "$CK_FIXTURE_PS_EXIT"\n')
+        ps.chmod(0o755)
+        self.env['CK_FIXTURE_PS_EXIT'] = '0'
         lsof = binaries / 'lsof'
-        lsof.write_text('#!/bin/sh\ncat ' + shlex.quote(str(self.open_file_fixture)) + '\n')
+        lsof.write_text('#!/bin/sh\n[ "$*" = "-Fn -p 999999998,999999999" ] || exit 1\n'
+                        'cat ' + shlex.quote(str(self.open_file_fixture)) + '\n')
         lsof.chmod(0o755)
         self.env['PATH'] = str(binaries) + os.pathsep + self.env['PATH']
         self.process = None
@@ -81,11 +91,17 @@ class CodexDiscoveryTests(unittest.TestCase):
                 'lsof() { printf "%s\\n" ' + shlex.quote(files) + '; }\n')
         source = WATCH if lane == 'watcher' else LOOP
         function = 'watcher_find_rollout' if lane == 'watcher' else 'find_rollout'
-        result = subprocess.run(['bash', '-c', source + stub + function + ' "%1"; :',
+        result = subprocess.run(['bash', '-c', source + stub + function + ' "%1"',
                                  str(ROOT / ('codexc' if lane == 'watcher' else 'codexc-loop'))],
                                 cwd=self.world, env=environment, text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # watcher_find_rollout ends with [ -n "$newest" ] when no match exists.
+        self.assertFalse(result.stderr, result.stderr)
+        self.assertIn(result.returncode, (0, 1) if lane == 'watcher' and not result.stdout else (0,))
         return result.stdout
+
+    def test_process_snapshot_failure_never_falls_back_to_history(self):
+        self.env['CK_FIXTURE_PS_EXIT'] = '1'
+        self.assertEqual(self.discover('loop', [self.parent]), '')
 
     def test_pane_without_open_file_proof_rejects_unique_project_history(self):
         for lane in ('watcher', 'loop'):
@@ -166,9 +182,32 @@ class CodexDiscoveryTests(unittest.TestCase):
         (self.sessions / 'link.jsonl').symlink_to(self.parent)
         outside = self.world / 'outside.jsonl'
         outside.write_text(self.parent.read_text())
-        self.assertEqual(self.discover('watcher', [outside, self.sessions / 'fifo.jsonl',
-                                                 self.sessions / 'link.jsonl']), '')
-        self.assertEqual(self.discover('loop'), str(self.parent))
+        bad = [outside, self.sessions / 'broken.jsonl', self.sessions / 'fifo.jsonl',
+               self.sessions / 'link.jsonl']
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, bad), '')
+                self.assertEqual(self.discover(lane, bad + [self.parent]), str(self.parent))
+
+    def test_broken_paths_do_not_hide_a_valid_main_session(self):
+        cycle = self.sessions / 'cycle.jsonl'
+        cycle.symlink_to(cycle.name)
+        malformed = self.rollout('bad-cwd', 'cli', 3, cwd='/bad\x00path')
+        for bad in (cycle, malformed):
+            for lane in ('watcher', 'loop'):
+                with self.subTest(lane=lane, bad=bad.name):
+                    self.assertEqual(self.discover(lane, [bad, self.parent]), str(self.parent))
+        self.assertEqual(LATEST_MAIN(self.home / 'sessions'), str(self.parent))
+
+    def test_parent_thread_id_alone_disqualifies_a_child_in_all_selectors(self):
+        child = json.loads(self.child.read_text())
+        child['payload'].update(source='cli', parentThreadId='parent')
+        self.child.write_text(json.dumps(child) + '\n')
+        for lane in ('watcher', 'loop'):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.discover(lane, [self.child]), '')
+                self.assertEqual(self.discover(lane, [self.child, self.parent]), str(self.parent))
+        self.assertEqual(LATEST_MAIN(self.home / 'sessions'), str(self.parent))
 
     def test_old_root_remains_available_when_open_file_proves_owner(self):
         old = time.time() - 600

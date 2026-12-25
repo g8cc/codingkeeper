@@ -65,8 +65,7 @@ class ParkReviveAudit(unittest.TestCase):
                       'unaccepted work must be observable outside receipt-only journal')
 
     def test_evidence_check_rejects_verbatim_template_echo(self):
-        headless = self.read('codexc-headless')
-        function = headless[headless.index('turn_has_evidence() {'):headless.index('\nheadless_wait_ready()')]
+        function = '. ' + shlex.quote(str(REPO / 'ck-common.sh'))
         with tempfile.TemporaryDirectory(prefix='ck-evidence-', dir='/private/tmp') as tmp:
             path = Path(tmp) / 'worker.log'
             path.write_text('**证据**： <依据> — 请填入测试结果\n')

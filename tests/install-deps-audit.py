@@ -81,6 +81,7 @@ class InstallDepsAudit(unittest.TestCase):
                          '--no-desktop must not invoke swiftc or replace the active app')
         self.assertIn('desktop build skipped by request', result.stdout)
         self.assertTrue((self.home / '.codex/bin/ck-session.py').is_symlink())
+        self.assertTrue((self.home / '.codex/bin/ck-tui-review.py').is_symlink())
 
     def test_healthy_versions_pass_quietly(self):
         self.env.update(FAKE_PY_TOMLLIB='1', FAKE_TMUX_VERSION='3.5a', FAKE_NODE_VERSION='v24.1.0')

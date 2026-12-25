@@ -79,11 +79,11 @@ final class KeeperContentView: NSView {
 
 // CodingKeeperBar — 任务面板 (双屏模式):
 //   空闲   → 顶边透明悬停区域 (无文字)
-//   悬停   → 光标进入细线条带, 弹出状态计数 (logo+客户端+运行数+待处理数)
+//   运行   → 顶边居中常驻燃烧总数，悬停也可查看各工具运行数和待处理数
 //   闪现   → 透明背景任务提示 4s (10s 去重), 自动收回
 //   待处理 → ⛔ 停止 / ⏸ 自动循环暂停: 透明背景计数常驻
 //   点击   → 任务卡片表格, 高度随行数封顶半屏, 超出滚动; 点别处 resignKey 收起
-// 渲染为单一状态机: expanded > flash > (hover∨attention)=counts > idle,
+// 渲染为单一状态机: expanded > flash > (running∨hover∨attention)=counts > idle,
 // 每轮刷新只走一个分支, 子视图 frame 按状态显式设置, 动画仅在高度变化时发生。
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -312,10 +312,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var tool = ""
         var active = false
         var parked = false
+        var pauseDescription = "已暂停，请用 ck status 核对原因"
         var running = false
         var phase = ""
         var nextRunAt: TimeInterval = 0
-        var hasWaitingPhase: Bool { ["waiting_window", "waiting_quota", "backoff", "waiting_fuel", "waiting_interaction", "waiting_provider"].contains(phase) }
+        var hasWaitingPhase: Bool { ["waiting_window", "waiting_quota", "backoff", "waiting_fuel", "waiting_interaction", "waiting_provider", "waiting_transport"].contains(phase) }
         var waiting = false
         var startedAt: TimeInterval = 0
         var ts: TimeInterval = 0
@@ -343,6 +344,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let age = Date().timeIntervalSince1970 - st.ts
         let fresh = st.ts.isFinite && st.ts > 0 && age >= -5 && age < freshWindow
         st.parked = FileManager.default.fileExists(atPath: kd + "/loop.halt")
+        if st.parked, let data = boundedFile(kd + "/loop.halt", limit: 512),
+           let reason = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            switch reason {
+            case "transport lost; work preserved": st.pauseDescription = "本地连接中断，请核对原会话、草稿和回执"
+            case "worker recheck mismatch", "review changed candidate": st.pauseDescription = "验收暂停，请核对回执与当前改动"
+            case "automatic runner park": st.pauseDescription = "自动挂起，请用 ck status 核对任务与回执"
+            case "operator pause", "paused by operator": st.pauseDescription = "人工暂停，确认后可用 ck resume 恢复"
+            case "review requires interactive client": st.pauseDescription = "服务商拒绝非交互审查，请检查审查入口"
+            case "session turn limit": st.pauseDescription = "会话轮次已满，请核对原工单和续接进度"
+            default: break
+            }
+        }
         st.waiting = st.hasWaitingPhase && !st.parked && fresh
         st.running = st.active && !st.parked && !st.hasWaitingPhase && fresh
         return st
@@ -365,6 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "backoff": return next.isEmpty ? "重试等待" : "重试等待 · \(next) 后重试"
         case "waiting_fuel": return "等待新任务或工程 Prompt"
         case "waiting_interaction": return "用户正在交互，自动任务让位"
+        case "waiting_transport": return "等待本地重连，保留原会话"
         case "waiting_provider": return "等待 provider 配置变更，保留原会话"
         default: return ""
         }
@@ -446,10 +460,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSAttributedString(attachment: att)
     }
 
+    var runningTotal: Int { lastCountsModel.reduce(0) { $0 + $1.run } }
+    var runningLabel: String { "燃烧中 \(runningTotal)" }
+
+    func compactState(expanded: Bool, flashing: Bool, hovering: Bool, active: Int, pending: Int) -> String {
+        if expanded { return "expanded" }
+        if flashing { return flashIsDone ? "flashDone" : "flashStart" }
+        if active > 0 || hovering || pending > 0 { return "counts" }
+        return "idle"
+    }
+
     // 计数横幅重建: [logo]tool [⟳N] [⏸N] — 转圈在数字前面。
     // 图标两侧用细空格对称留白: 此前左缘仅靠 icon 内边距 (~1.5px) 前贴后宽
     func rebuildCountsBanner() {
         let m = NSMutableAttributedString()
+        m.append(NSAttributedString(string: runningLabel,
+            attributes: [.foregroundColor: NSColor.white, .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)]))
+        if !lastCountsModel.isEmpty { m.append(NSAttributedString(string: "  ·  ", attributes: [.foregroundColor: NSColor.secondaryLabelColor])) }
         if !lastWaitingSummary.isEmpty {
             m.append(NSAttributedString(string: lastWaitingSummary + "  ·  ",
                 attributes: [.foregroundColor: NSColor.white]))
@@ -470,6 +497,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 m.append(NSAttributedString(string: "\u{2009}\(c.pend)", attributes: [.foregroundColor: NSColor.white]))
             }
         }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byTruncatingTail
+        m.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: m.length))
         bannerText.attributedStringValue = m
     }
     func spinnerTick() {
@@ -551,9 +582,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var nowDoneKeys = Set<String>()
         for (proj, st) in cachedStatuses {
             if st.parked {
-                events.append(("⏸ \(st.name) 自动循环已暂停", "加任务到 queue.md 或 ck resume 复燃"))
+                events.append(("⏸ \(st.name) 自动循环已暂停", st.pauseDescription))
                 attention.append((name: st.name, tool: st.tool.isEmpty ? "codex" : st.tool,
-                                  reason: "自动循环已暂停 (ck resume 复燃)"))
+                                  reason: st.pauseDescription))
             } else if st.waiting {
                 attention.append((name: st.name, tool: st.tool.isEmpty ? "codex" : st.tool,
                                   reason: waitingDescription(st)))
@@ -642,12 +673,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let bx = screen.frame.minX + (screen.frame.width - self.barW) / 2
             let now = Date()
 
-            // ── 单一状态机: expanded > flash > (hover∨attention)=counts > idle ──
-            let state: String
-            if self.userExpanded { state = "expanded" }
-            else if now < self.flashUntil { state = self.flashIsDone ? "flashDone" : "flashStart" }
-            else if self.hoverActive || !attention.isEmpty { state = "counts" }
-            else { state = "idle" }
+            // ── 单一状态机: expanded > flash > (running∨hover∨attention)=counts > idle ──
+            let state = self.compactState(expanded: self.userExpanded, flashing: now < self.flashUntil,
+                                          hovering: self.hoverActive, active: self.runningTotal, pending: attention.count)
 
             // ── 每状态的子视图显式布局 (不依赖固定 frame 叠放) ──
             self.bannerText.frame = NSRect(x: 10, y: (self.hSmall - 17) / 2, width: self.barW - 20, height: 17)
@@ -669,7 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.bannerText.attributedStringValue = NSAttributedString(
                     string: idle, attributes: [.foregroundColor: NSColor.secondaryLabelColor])
             case "flashStart", "flashDone":
-                self.flashTitle.stringValue = self.flashCandidateTitle ?? ""
+                self.flashTitle.stringValue = self.runningLabel + "  ·  " + (self.flashCandidateTitle ?? "")
                 self.flashBody.stringValue = self.flashCandidateBody ?? ""
             case "expanded":
                 break
@@ -725,8 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             // 转圈动画: 计数态且有运行任务时以 0.15s 步进旋转 (待处理只有静态暂停章)
-            let runTotal = self.lastCountsModel.reduce(0) { $0 + $1.run }
-            if state == "counts" && runTotal > 0 {
+            if state == "counts" && self.runningTotal > 0 {
                 if self.spinnerTimer == nil || self.spinnerTimer?.isValid != true {
                     self.spinnerTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
                         self.spinnerTick()

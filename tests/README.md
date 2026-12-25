@@ -33,11 +33,15 @@ tests/run-all                            # 无参数就是 full
 
 `prompts` 的 shell 夹具拥有独立进程组，成功或超时后都先回收自有子进程再删除临时世界；回归检查超时不遗留写入进程且保留无关进程。真实队列流程的墙钟预算与业务断言分别维护，不以增加预算替代状态验收。
 
+`syntax` 自动编译根目录的 Python 模块、`packaging/` 与 `tests/` 下的 Python 文件，以及无扩展名的 `codexc-review-leaf`。`harness-runner` 在临时仓库注入语法错误，验证用量模块、打包入口和新增模块的错误会阻止通过。`python-static` 另用 AST 检查这些源码里的重复字面量字典键，避免字段被静默覆盖。
+
 quick 用于迭代，full 是提交与发布前完整离线门禁；pre-commit 固定 full。测试名以 `--list` 为准，不能把阶段与 audit 套件名称混用。
+
+`transport` 验证断线页脚、输入后回车前断线、人工暂停优先与历史文本对照。`session-binding` 验证快速重连、代次变更和暂停写入失败。`runner-boundaries` 验证修复回执重查、旧控制器格式兼容，以及后续人工对话的显式摘要与原回执边界。
 
 `session-safety` 使用私有 HOME、真实 SQLite 关联、进程持有文件与假 tmux 返回值，验证误删保护、级联、双库失败/重试、运行中与被杀 disposable、daily 父子会话及多会话选择。它不调用模型，也不证明真实桌面清理结果；该套件新增时 full 清单为 57 个顶层检查。
 
-`native-startup` 是离线审计：使用假 CLI/tmux 和真实 PTY，覆盖加载标题等待、attach 失败、凭证隔离、分片终端查询、未提交草稿/换行、断开重连、登录门、取消与清理错误。它不会运行真实 Codex。新增后当前 full 清单为 58 个顶层检查，真实原生冒烟仍只出现在 manual 清单。
+`native-startup` 是离线审计：使用假 CLI/tmux 和真实 PTY，覆盖加载标题等待、attach 失败、凭证隔离、分片终端查询、未提交草稿/换行、断开重连、登录门、取消与清理错误。它不会运行真实 Codex。加入时 full 清单为 58 个顶层检查；当前阶段与套件清单以 `tests/run-all --list` 为准。真实原生冒烟仍只出现在 manual 清单。
 
 所有 `*-audit.py` 自动接入，无需追加硬编码名单。新增测试须核对清单中能发现它。可选 `native-startup-smoke.py` 和 `benchmark-status.py` 属于人工入口，清单单独列出，不纳入默认套件；前者会启动真实 Codex，后者比较指定版本性能。
 
@@ -104,10 +108,11 @@ SKIP 识别包括行首 `SKIP:` 和 unittest 的 skipped 汇总/逐项提示；�
 | 工具会话与派生数据 | zcode-session、dsh-session、session-hygiene、relocation |
 | 时段、配额与人工会话 | window、zcode-window、watch-window、zcode-quota、interaction |
 | 启动、续命和日常调度 | startup、night-loop、loop-daily、tool-watchers |
-| Gate/review 中断与恢复 | runner-boundaries：阶段与预算保留；review-leaf：精确候选、最终裁定、Codex/auto 只读证据读取与 ZCode 执行禁用、大小边界及 SIGTERM 后审查临时目录清理；burn-runtime：owner SIGKILL 后 worker/精确登记清理与 live sibling 登记保护 |
+| Gate/review 中断与恢复 | runner-boundaries：阶段与预算保留、明确 403 分类、recheck 候选和完成回执固定、后续队列任务恢复；review-leaf：交互审查项目 allowlist、输入框延迟就绪与用量预留边界、只读最终裁定；burn-runtime：owner SIGKILL 后 worker/精确登记清理与 live sibling 登记保护 |
 | Codex 主/子会话隔离与 429 续跑 | codex-watch、pane-rollout：pane 进程文件归属、无证据拒绝历史回退、loop、主回合发送及子 Agent 完成隔离 |
+| 会话轮次耗尽 | turn-limit、session-binding、tool-watchers、zcode-session、dsh-session。覆盖明确错误、草稿、归属、长文本粘贴与单次提交、续接原工单和修复反馈、重复触顶与无重复回执。使用本地夹具，不验证外部供应商 |
 | Provider 配置切换后恢复 | provider-config、provider-supervisor、provider-headless：有效配置、Pi 凭证优先级和插值、dsh 分层补丁、exact resume、实际进程、草稿/归属/预算与任务连续性 |
-| 燃料、领域包和晨报 | prompts、fuel-extension、product-fuel |
+| 燃料、领域包和晨报 | prompts、fuel-extension、product-fuel。含两个可选包的隔离启停、按顺序保留与完成、全部目录加 128 份自定义方向 |
 | 状态性能与日志 | status、quality-trend、log-location |
 | 部署、版本制品与桌面 | release（源码 archive 校验、隔离安装/升级/回滚与状态保留）、watchdog-deploy、watchdog-install、install-deps、desktop、swift-gate |
 | Harness 自身与文档 | harness-runner、harness、isolate-cleanup、docs |

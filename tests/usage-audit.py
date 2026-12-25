@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -145,6 +144,61 @@ class UsageAudit(unittest.TestCase):
         self.assertIsNone(row['cost_micros'])
         self.assertEqual(row['usage_status'], 'invalid')
         self.assertFalse(Path(token).exists())
+
+    def test_pending_codex_symlink_loop_records_unknown_and_releases_attempt(self):
+        sessions = self.project.resolve() / 'sessions'
+        sessions.mkdir()
+        session_id = '21a1e211-6de4-7b12-a07f-217fd0c2cef4'
+        source = sessions / ('rollout-' + session_id + '.jsonl')
+        with mock.patch.dict(os.environ, CODEX_HOME=str(sessions.parent)):
+            native = self.m.snapshot_native('codex', str(source), 0, new_session={
+                'session_id': session_id, 'project': str(self.project)})
+        self.assertTrue(native['pending_creation'])
+        token = Path(self.m.begin(self.project, 'worker', 'codex', 'symlink-loop', native=native))
+        source.symlink_to(source.name)
+        row = self.m.finish_native(token, str(source), 'success', 0)
+        self.assertEqual(row['usage_status'], 'invalid')
+        self.assertEqual(row['cost_status'], 'unknown')
+        self.assertIsNone(row['input_tokens'])
+        self.assertIsNone(row['output_tokens'])
+        self.assertEqual(row['request_count'], 1)
+        self.assertFalse(token.exists(), 'malformed native path left its reservation active')
+        self.assertEqual(self.m.finish_native(token, str(source), 'success', 0), row)
+        self.assertEqual(self.m.summary(self.project)['requests'], 1)
+
+    def test_receipt_errors_cannot_leave_budget_reservations_active(self):
+        cases = {
+            'cost-overflow': json.dumps({'type': 'result', 'usage': {}, 'total_cost_usd': '1e1000000'}),
+            'cost-precision': json.dumps({'type': 'result', 'usage': {}, 'total_cost_usd': 1e30}),
+            'pi-message': json.dumps({'type': 'message_end', 'message': {'id': ['bad'], 'usage': {}}}),
+            'opencode-session': json.dumps({'type': 'message.part.updated', 'properties': {'part': {
+                'type': 'step-finish', 'id': 'first', 'sessionID': {'bad': 1}}}}),
+            'nested': '{"usage":{"input_tokens":' + '[' * 10000 + '0' + ']' * 10000 + '}}',
+        }
+        for name, line in cases.items():
+            with self.subTest(name=name):
+                token = Path(self.m.begin(self.project, 'worker', 'headless', name))
+                self.output.write_text(line + '\n')
+                row = self.m.finish(token, self.output, 'success', 0)
+                self.assertEqual((row['usage_status'], row['cost_status']), ('invalid', 'unknown'))
+                self.assertIsNone(row['cost_micros'])
+                self.assertFalse(token.exists())
+        summary = self.m.summary(self.project)
+        self.assertEqual((summary['unknown_cost_requests'], summary['active']), (len(cases), 0))
+
+    def test_native_read_failure_and_failed_ledger_write_retain_one_retryable_attempt(self):
+        native = self.m.snapshot_native('pi', str(self.output), 0)
+        token = Path(self.m.begin(self.project, 'worker', 'pi', 'unreadable', native=native))
+        self.output.unlink()
+        self.output.symlink_to(self.output.name)
+        with mock.patch.object(self.m, 'save_rows', side_effect=OSError('full disk')):
+            with self.assertRaisesRegex(OSError, 'full disk'):
+                self.m.finish_native(token, str(self.output), 'timeout', 124)
+        self.assertTrue(token.is_file())
+        row = self.m.finish_native(token, str(self.output), 'timeout', 124)
+        self.assertEqual((row['usage_status'], row['status'], row['exit_code']), ('invalid', 'timeout', 124))
+        self.assertFalse(token.exists())
+        self.assertEqual(self.m.summary(self.project)['unknown_cost_requests'], 1)
 
     def test_unknown_budget_counts_each_native_response_not_just_ledger_rows(self):
         self.write_budget(max_unknown_cost_requests=2)
@@ -293,8 +347,7 @@ class UsageAudit(unittest.TestCase):
     def test_duplicate_native_event_with_conflicting_receipt_is_unknown_not_underreported(self):
         first = {'type': 'message.part.updated', 'properties': {'part': {
             'id': 'part-1', 'sessionID': 'session-1', 'messageID': 'message-1',
-            'id': 'part-1', 'sessionID': 'session-1', 'messageID': 'message-1',
-                'type': 'step-finish', 'cost': 0.000005,
+            'type': 'step-finish', 'cost': 0.000005,
             'tokens': {'input': 8, 'output': 1}}}}
         changed = json.loads(json.dumps(first))
         changed['properties']['part']['cost'] = 0.000006

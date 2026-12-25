@@ -43,7 +43,7 @@ tests/run-all --profile full --keep-artifacts --report /private/tmp/ck-full-repo
 | 时段、配额、人工占用 | `ck-window.py`、`ck-interaction.py` | window、zcode-window、watch-window、zcode-quota、interaction |
 | 燃料、待决策和晨报 | `ck-prompts.py`、`ck-fuel-packs.py`、`ck-morning.py` | prompts、fuel-extension、product-fuel |
 | 安装、看门狗、日志与桌面 | `install.sh`、`packaging/`、`burn-watch.sh`、`desktop/` | install-deps、watchdog-deploy、watchdog-install、log-location、desktop、swift-gate |
-| 测试基础设施与文档 | `tests/run-all`、`tests/harness.py`、`tests/isolate.py` | harness-runner、harness、isolate-cleanup、docs，及 docs 阶段 |
+| 测试基础设施与文档 | `tests/run-all`、`tests/harness.py`、`tests/isolate.py`、`tests/python-static-audit.py` | harness-runner、harness、isolate-cleanup、python-static、docs，及 docs 阶段 |
 
 所有 `tests/*-audit.py` 自动进入 audit 阶段。新增文件不必修改手工名单；测试本身仍要证明真实行为，不能只检查实现中是否出现某个字符串。完整命名以 `tests/run-all --list` 为准。
 

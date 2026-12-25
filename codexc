@@ -68,6 +68,7 @@
 #   CODEXC_AUTO_YES        auto-approve mode: 1 = full-auto (default: skip all
 #                          approval prompts, no sandbox), 2 = skip prompts but
 #                          keep the workspace sandbox, 0 = off (codex asks)
+#   CODEXC_SESSION_ROLLOVER     renew a capped managed worker once per item (default 1)
 #   CODEXC_PROVIDER_RECOVERY    reload changed provider after failure (0/1, default 1)
 #   CODEXC_PROVIDER_MAX_RESTARTS bounded configuration switches (default 2)
 #   CODEXC_PROVIDER_POLL        configuration check seconds (default 2)
@@ -181,6 +182,32 @@ has_explicit_auto_mode() {
             --ask-for-approval|--ask-for-approval=*|--sandbox|--sandbox=*|--dangerously-bypass-approvals-and-sandbox|--full-auto|--yolo|-a|-s|-a?*|-s?*|--dangerously-skip-permissions|--permission-mode|--permission-mode=*|--auto) return 0 ;;
             --) return 1 ;;
         esac
+        shift
+    done
+    return 1
+}
+
+is_codex_resume_command() {
+    local arg skip_value=0
+    [ "$CODEXC_TOOL" = codex ] || return 1
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        if [ "$skip_value" = 1 ]; then
+            skip_value=0
+        elif [ "$arg" = "--" ]; then
+            return 1
+        elif [ "$arg" = "resume" ]; then
+            return 0
+        elif [ "$arg" = "-c" ] || [ "$arg" = "--config" ] ||
+             [ "$arg" = "-m" ] || [ "$arg" = "--model" ] ||
+             [ "$arg" = "-s" ] || [ "$arg" = "--sandbox" ] ||
+             [ "$arg" = "-a" ] || [ "$arg" = "--ask-for-approval" ] ||
+             [ "$arg" = "-C" ] || [ "$arg" = "--cd" ] ||
+             [ "$arg" = "--profile" ] || [ "$arg" = "--add-dir" ]; then
+            skip_value=1
+        elif [[ "$arg" != -* ]]; then
+            return 1
+        fi
         shift
     done
     return 1
@@ -417,6 +444,9 @@ scheduler_pane_busy() {
     screen="$(tmux capture-pane -p -t "$1" 2>/dev/null)" || return 0
     case "$CODEXC_TOOL" in
         opencode) ! printf '%s\n' "$screen" | tail -5 | grep -q 'ctrl+p commands' ;;
+        codex)
+            ( . "$SCRIPT_DIR/ck-common.sh" && ck_codex_screen_ready "$1" "$screen" ) || return 0
+            printf '%s\n' "$screen" | grep -qi 'to interrupt' ;;
         *) printf '%s\n' "$screen" | grep -qi 'to interrupt' ;;
     esac
 }
@@ -467,6 +497,7 @@ run_scheduler() {
             return 0
         }
         if scheduler_pane_busy "$pane"; then
+            [ ! -e .codingkeeper/loop.halt ] || return 1
             sleep 5
             continue
         fi
@@ -479,12 +510,14 @@ run_scheduler() {
     echo "$(date '+%F %T') scheduler: firing scheduled prompt: $prompt" >> "$WATCHLOG"
     notify "Scheduled prompt fired"
     scheduler_pane_owned "$pane" "$owner" >/dev/null || return 1
+    scheduler_available && ! scheduler_pane_busy "$pane" || return 1
     tmux send-keys -t "$pane" -l -- "$prompt" || {
         echo "$(date '+%F %T') scheduler: failed to send prompt text" >> "$WATCHLOG"
         return 1
     }
     sleep 0.4
     scheduler_pane_owned "$pane" "$owner" >/dev/null || return 1
+    scheduler_available && ! scheduler_pane_busy "$pane" || return 1
     tmux send-keys -t "$pane" Enter || {
         echo "$(date '+%F %T') scheduler: failed to submit prompt" >> "$WATCHLOG"
         return 1
@@ -608,7 +641,7 @@ PYEOF4
         fi
         cur="$(stat -f '%z' "$sess_file" 2>/dev/null || echo 0)"
         [ "$cur" -ne "$sess_off" ] || continue
-        out="$(python3 - "$sess_file" "$sess_off" <<'PYEOF6'
+        out="$(python3 - "$sess_file" "$sess_off" "$SCRIPT_DIR/ck-provider.py" <<'PYEOF6'
 import json, os, sys
 path = sys.argv[1]
 offset = int(sys.argv[2])
@@ -651,6 +684,10 @@ for b in parts[:-1]:
     if ptype != "task_complete": continue
     err = payload.get("error")
     if err:
+        import runpy
+        if runpy.run_path(sys.argv[3])["error_is_session_limit"](err):
+            out.append("limit\t")
+            continue
         text = err.get("message", "") if isinstance(err, dict) else str(err)
         out.append("err\t" + " ".join(str(text).split())[:200])
     else:
@@ -687,6 +724,14 @@ PYEOF6
                     human="$((dur / 60))m$((dur % 60))s"
                     notify "✅ 任务完成 (${human}): ${api_text:0:60}"
                     echo "$(date '+%F %T') notified: task completed (${human}): ${api_text:0:80}" >> "$WATCHLOG"
+                    continue ;;
+                limit)
+                    ck_provider_event "$pane" "$follow_pid" "$sess_file" "$sess_off-limit" clear || true
+                    echo "$(date '+%F %T') session turn limit reached; no watcher retry" >> "$WATCHLOG"
+                    if [ "${CODEXC_LOOP:-0}" != 1 ]; then
+                        write_status "会话轮次已满，可用 /compact 或 /new 续接" 0 "${turn_start:-0}"
+                    fi
+                    turn_start=""
                     continue ;;
                 err) ;;
                 *) continue ;;
@@ -726,20 +771,22 @@ PYEOF6
                 return 0
             fi
             [ -n "$(tmux display-message -p -t "$pane" '#{pane_id}' 2>/dev/null)" ] || { echo "$(date '+%F %T') pane gone, watcher stopping" >> "$WATCHLOG"; return 0; }
-            if tmux capture-pane -p -t "$pane" 2>/dev/null | grep -q "to interrupt"; then
+            if scheduler_pane_busy "$pane"; then
                 echo "$(date '+%F %T') turn still active, skipping send" >> "$WATCHLOG"
                 continue
             fi
             sleep 3
             [ -n "$(tmux display-message -p -t "$pane" '#{pane_id}' 2>/dev/null)" ] || return 0
-            tmux capture-pane -p -t "$pane" 2>/dev/null | grep -q "to interrupt" && continue
+            scheduler_pane_busy "$pane" && continue
             ck_provider_event "$pane" "$follow_pid" "$sess_file" "$sess_off" error "$api_text"
             [ "$?" != 75 ] || continue
             echo "$(date '+%F %T') Turn error in rollout -> auto-continue #$((count+1)): ${api_text:0:80}" >> "$WATCHLOG"
             kill -0 "$follow_pid" 2>/dev/null || return 0
+            scheduler_pane_busy "$pane" && continue
             tmux send-keys -t "$pane" -l -- "$CODEXC_MESSAGE" || return 0
             sleep 0.4
             kill -0 "$follow_pid" 2>/dev/null || return 0
+            scheduler_pane_busy "$pane" && return 0
             tmux send-keys -t "$pane" Enter || return 0
             count=$((count + 1)); ts_last=$(date +%s)
         done <<EOF
@@ -771,6 +818,8 @@ ready = 0
 try:
     spec = importlib.util.spec_from_file_location("leaf", sys.argv[6])
     leaf = importlib.util.module_from_spec(spec); spec.loader.exec_module(leaf)
+    if parked and leaf.transport_parked():
+        sys.exit(0)
     ready = leaf.queue_stats(leaf.read_queue(os.path.join(pdir, "queue.md")))["ready"]
 except (OSError, ValueError, UnicodeError):
     pass
@@ -1111,7 +1160,7 @@ if [ -n "${TMUX:-}" ]; then
     # auto-yes: official flags skip all approval prompts; never override
     # approval/sandbox flags the user passed explicitly
     codex_flags=""
-    if ! has_explicit_auto_mode "$@"; then
+    if ! has_explicit_auto_mode "$@" && ! is_codex_resume_command "$@"; then
         case "$CODEXC_TOOL" in
             claude)
                 case "$CODEXC_AUTO_YES" in
@@ -1198,7 +1247,8 @@ codex_args=""
 # A long-lived tmux server carries the environment from its first client.
 # Clear supported settings there, then apply this invocation's values explicitly.
 inner_env=""
-for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_NATIVE_READY_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
+client_settings=(CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_NATIVE_READY_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_RECHECK_TURN CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_PROMPT_IDS CODEXC_FUEL_PACKS CODEXC_SESSION_ROLLOVER CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR)
+for setting in "${client_settings[@]}"; do
     inner_env="$inner_env -u $setting"
 done
 inner="env$inner_env PATH=$(printf '%q' "$PATH") \
@@ -1216,7 +1266,7 @@ CODEXC_AUTO_YES=$(printf '%q' "$CODEXC_AUTO_YES") \
 CODEXC_LOOP=$(printf '%q' "${CODEXC_LOOP:-}") \
 CODEXC_TOOL=$(printf '%q' "$CODEXC_TOOL") \
 CLAUDE_CONFIG_DIR=$(printf '%q' "$CLAUDE_DIR")"
-for setting in CODEXC_NOTIFY CODEXC_NOTIFY_SECS CODEXC_NOTIFY_GAP CODEXC_LOOP_NOTIFY CODEXC_LOOP_POLL CODEXC_LOOP_STALL CODEXC_TURN_TIMEOUT CODEXC_NATIVE_READY_TIMEOUT CODEXC_LOOP_DRY CODEXC_LOOP_IDLE CODEXC_IDLE_PARK CODEXC_LOOP_ROLLOUT CODEXC_GATE_TIMEOUT CODEXC_GATE_RETRIES CODEXC_REVIEW_CMD CODEXC_REVIEW_PASS CODEXC_REVIEW_ROUNDS CODEXC_REVIEW_PARSE_RETRIES CODEXC_REVIEW_TIMEOUT CODEXC_PROVIDER_RECOVERY CODEXC_PROVIDER_MAX_RESTARTS CODEXC_PROVIDER_POLL CODEXC_FUEL_RECHECK CODEXC_SOURCE_RECHECK CODEXC_BANNER CODEXC_PROMPT_ROTATION CODEXC_REQUIRE_GATE CODEXC_NIGHT_IDLE CODEXC_NIGHT_WINDOW CODEXC_NIGHT_TZ CODEXC_ACTIVE_WINDOW CODEXC_ACTIVE_TZ PI_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_DATA_DIR CLAUDE_CONFIG_DIR; do
+for setting in "${client_settings[@]}"; do
     if declare -p "$setting" >/dev/null 2>&1; then
         inner="$inner $setting=$(printf '%q' "${!setting}")"
     fi

@@ -13,21 +13,21 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ENTRIES = ('codexc-loop', 'codexc-headless')
+ENTRIES = ('codexc-loop', 'codexc-headless', 'ck-init-furnace')
 
 
 class InitParityAudit(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='ck-init-parity-')
         self.root = Path(self.tmp.name)
-        self.env = dict(os.environ)
+        self.env = dict(os.environ, HOME=str(self.root / 'home'))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def init(self, entry, project):
         (self.root / project).mkdir(parents=True, exist_ok=True)
-        return subprocess.run([str(REPO / entry), 'init'], cwd=str(self.root / project),
+        return subprocess.run([str(REPO / entry), '.' if entry == 'ck-init-furnace' else 'init'], cwd=str(self.root / project),
                               env=self.env, text=True, capture_output=True, timeout=60)
 
     def gate(self, project):
@@ -52,6 +52,28 @@ class InitParityAudit(unittest.TestCase):
                 result = self.init(entry, f'bare-{entry}')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('CK_GATE_PLACEHOLDER', self.gate(f'bare-{entry}'))
+                gate = self.root / f'bare-{entry}' / '.codingkeeper/gate.sh'
+                result = subprocess.run([str(gate)], cwd=self.root, capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0, 'running a placeholder provides no passing evidence')
+
+    def test_gate_executes_and_first_assignment_is_bounded(self):
+        for entry in ENTRIES:
+            with self.subTest(entry=entry):
+                cwd = self.root / entry
+                cwd.mkdir()
+                for command, passed in [('false', False), ('true', True)]:
+                    (cwd / 'Makefile').write_text('test:\n\t@echo ran >> marker\n\t@' + command + '\n')
+                    self.assertEqual(self.init(entry, entry).returncode, 0)
+                    result = subprocess.run(['bash', '.codingkeeper/gate.sh'], cwd=cwd, env=self.env,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, passed)
+                self.assertEqual((cwd / 'marker').read_text().splitlines(), ['ran', 'ran'])
+                queue = (cwd / '.codingkeeper/queue.md').read_text()
+                self.assertIn('最多推荐一张', queue)
+                leaves = subprocess.run([str(REPO / 'ck'), 'leaves', '--json'], cwd=cwd, env=self.env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(leaves.returncode, 0, leaves.stdout + leaves.stderr)
+                self.assertNotIn('unbounded-task', leaves.stdout)
 
     def test_both_channels_share_one_gate_generator(self):
         # 防回漂: 门禁生成语义只许住在 ck-common.sh, 通道内不得再有第二实现

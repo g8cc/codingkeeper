@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -98,9 +99,9 @@ def run():
             final = event.get('text')
         elif kind == 'status' and event.get('phase') == 'turn_end':
             reason = event.get('reason')
-        elif kind == 'error':
-            diagnostics = json.dumps(event)[-4096:]
-            protocol_error = 'dsh reported an error event'
+        elif kind == 'error' or (kind is None and 'error' in event):
+            diagnostics = json.dumps(event, ensure_ascii=False)[-4096:]
+            protocol_error = protocol_error or 'dsh reported an error event'
 
     # Regular files avoid inherited stdout pipes keeping the adapter alive
     # after the CLI exits. Outer runner owns process-group timeout/cleanup.
@@ -133,7 +134,11 @@ def run():
         diagnostics += os.pread(errors.fileno(), 4096, max(0, size - 4096)).decode('utf-8', 'replace')
     completed = isinstance(reason, dict) and reason.get('kind') == 'completed'
     if rc or protocol_error or not root or not completed or not isinstance(final, str) or not final.strip():
-        detail = diagnostics + ' ' + json.dumps(reason)
+        detail = diagnostics + ' ' + json.dumps(reason, ensure_ascii=False)
+        if (protocol_error in ('', 'dsh reported an error event') and
+                runpy.run_path(str(Path(__file__).resolve().with_name('ck-provider.py')))['error_is_session_limit'](detail)):
+            print('CK_ERROR_CLASS: session_limit')
+            return 1
         print('dsh turn failed: ' + (protocol_error or 'missing successful final result'))
         print(detail[-4096:])
         print('CK_ERROR_CLASS: ' + classify(detail))

@@ -17,26 +17,32 @@
 | `runner.lock`、`runner.owner`、`loop.pid` | 共享 runner 锁 / runner 与观察端 | 核实 PID 身份、owner token 与锁占用；不要凭陈旧 PID 终止别的进程 |
 | `.review-groups.*/<pgid>.json` | 进程 supervisor 原子登记 / runner 清理与 owner 监测 | 记录 token、进程组及 owner 启动代次；owner 消失时 supervisor 先移除自身精确登记，再终止自有组，父目录仅为空时移除；不扫描删除兄弟登记，登记清理报错仍终止自有 worker |
 | `status.json` | `ck-common.sh` / CLI、桌面、watchdog | 是观察快照，结合心跳、owner 与真实进程核对；不能单独证明任务验收 |
+| `session-<pane>.json` | Codex 中继 / supervisor 与投递端 | `generation`、`attempt` 和进程出生标识约束原线程。断线或替换观察进程时留下带原线程/源文件/重试次数的 `disconnect` recovery anchor；自动恢复只允许原 owner 在原 pane、空输入和无人工暂停下有限重连。连接恢复后先读原回执，恢复失败仍保持 `waiting_transport`，由同一 anchor 继续退避重试；不把可恢复的连接问题升级为永久 `loop.halt`。会话锁内核对代次，已有人工暂停优先；已完成回执仍可只读核对。 |
 | `provider-<pane>.json`、`provider-supervisor-<pane>.json` | watcher / TUI supervisor | 原子事件绑定本次启动代际与 pane/owner/项目及精确主 session ID（必要时含来源路径），只保存身份、来源与配置指纹，不保存密钥、提示词、响应或错误原文；旧代际不触发恢复，不能凭这些文件终止任意进程 |
 | `loop.halt` | `ck pause` / `ck resume`、runner、watchdog | 写入、条件复燃与验收共用 `acceptance.lock`；人工暂停优先于自动复燃，先解释原因，再解除并按通道需要重启 |
 | `quota-until` | headless 配额处理 / runner、watchdog | 持久化等待，不因服务重启清空；坏值须排障，不能视作已恢复额度 |
 | `zcode-session-id`、`zcode-session-id.retry` | ZCode 适配器 / 下一轮 | 主 ID 优先，失败保留可续接 ID；归属无法核验时停止，确需重建先同时备份两份 |
 | `dsh-session-id` | dsh 适配器 / 下一轮 | 保存本次结构化 session 事件的 ID；失败保留，不静默切新上下文 |
 | `active-leaf.json` | leaf 生命周期 / 验收与证据保留 | 活动候选需要保留，不能当作过期缓存删除 |
+| `evidence/<id>/session-rollover.json` | runner 经 `ck-leaf.py` 写入 | 在 `acceptance.lock` 内预留本工单唯一一次换会话机会。写入后中断也保留该记录。headless 的旧指针归档为同目录 `previous-session-id`，不清理历史或修改侧栏 |
+| `evidence/<id>/noop.json` | 空闲回合 / 启动恢复 | 锁内复核无改动后记录工单和燃料绑定，随后结算游标、关闭活动工单。中断后可重放，不写 journal |
 | `acceptance.pending.json` | `ck-leaf.py` / 启动恢复 | 校验叶子 ID、证据目录、manifest 指纹、任务绑定和精确队列跃迁后幂等补齐 queue/journal/receipt；证据叶子符号链接和外部队列冲突均拒绝并保留现场。pending、leaf 与 evidence 仍位于项目工作区；这些一致性校验不构成同一 OS 用户下的隔离或授权边界。 |
 | `journal` | 验收事务 / status、morning、quality-trend | receipt 关联的验收记录；验收读写仅接受普通文件，拒绝符号链接和 FIFO；旧格式记录不能追溯成新式完整快照 |
 | `evidence/<id>/`、`evidence/.blobs/` | leaf 快照与验证 / reviewer、维护者 | 每份证据含 `blobs/` 引用，共享内容在 `.blobs/`；保留基线、候选、输出与 accepted receipt，按源码权限保护 |
 | `burn-cursor.json`、`fuel-packs.json`、`prompts/` | 燃料管理 / runner | 配置与轮转持久化；目录变化触发重扫，不能将等待燃料误当作正在调用模型 |
 
-证据保留由实现核验引用再回收，不直接手动删除共享 blob。默认保留最近 50 份已验收历史；活动、pending 和未验收证据受到保护，journal 不随历史快照回收。单文件内容 blob 上限 16 MiB，快照内容 128 MiB，50,000 路径上限；超限与哈希策略见 [FUEL](FUEL.md)。
+证据保留由实现核验引用再回收，不直接手动删除共享 blob。默认分别保留最近 50 份已验收历史与 50 份已完成的无改动记录；活动、pending 和未验收证据受到保护，journal 不随历史快照回收。单文件内容 blob 上限 16 MiB，快照内容 128 MiB，50,000 路径上限；超限与哈希策略见 [FUEL](FUEL.md)。
 
 Runner 正常退出或处理 TERM/INT/HUP 时，先清理自有子进程，再在 `runner.lock` 内核对完整 owner PID/token，将已有普通 `status.json` 原子写为 `active=false`、`phase=stopped`、`next_run_at=0`，最后释放 owner；已经结束的 `active=false / phase=idle` 保持 idle。保留任务、工具、开始时间、队列及人工 halt 原因；旧 owner 不得覆盖替换实例。缺失、损坏、过大或非普通状态文件不阻塞 owner 回收，也不跟随符号链接写入。SIGKILL 无法执行退出清理，桌面仍以 120 秒心跳过期作为兜底。
+
+燃料工单在 `active-leaf.json` 和 `leaf.json` 中记录相同的方向、令牌和 Prompt 哈希。验收事务校验预留，写入回执后结算令牌，再删除活动和 pending 状态。恢复时已结算的同一令牌幂等，不能消耗下一方向。普通配置变更和会话轮次耗尽的不同处理见 [Provider 恢复](PROVIDER-RECOVERY.md)。
 
 ## 全局与外部存储
 
 | 存储 | 说明 | 修改约束 |
 |---|---|---|
 | `~/.codingkeeper/projects` | 物理路径去重的项目登记，配有 `projects.lock` | 锁内原子更新；迁移后核对旧路径、符号链接与重复项 |
+| `~/.codingkeeper/codex-tui-review.projects` | 显式授权使用交互式独立审查的 Codex TUI 项目物理路径 | 每行一个绝对路径；设置不切换供应商；显式 reviewer 命令优先。移除项目须通过原子替换并核对其运行任务 |
 | `~/.codingkeeper/*log` | watch、daily 与其他运维时间线 | `CODEXC_LOG_DIR` 可覆盖；日志不是验收 receipt |
 | `~/.codingkeeper/zcode-cleanup/*.json` | 明确自有的 probe/review 会话 ID、数据库路径及运行进程代次；不含提示词/响应/凭证 | 同目录临时文件原子替换；`cleanup.lock` 串行删除，失败保留请求供 watchdog 重试；不按标题或年龄推断归属 |
 | ZCode CLI `db.sqlite` | 会话持久化 directory/path 与关联数据 | 迁移与清理前备份，校验真实 schema；改工作目录外层 `cd` 不能修复 resume cwd |
@@ -75,6 +81,8 @@ Runner 正常退出或处理 TERM/INT/HUP 时，先清理自有子进程，再�
 Pi 恢复事件同时接受原生 `--<encoded-cwd>--` 与历史项目目录布局，仍要求精确 ID/cwd 且解析后位于会话根内；不将相邻项目或指向根外的链接纳入。Pi 的首次日志路径由原生 CLI 创建，预留只采用当前存活 supervisor 明确自动分配的 `session_pending` ID 和原生项目目录；完成后从实际日志核对该 ID/项目。显式/恢复 ID 没有新建凭据时保持 unknown，不将其已有历史从零累计。
 
 `usage.jsonl` 与未结算预留在同一项目用量锁内共同防止初始零基线被重复使用；发送失败或 owner 崩溃后仍保留这次记账，不假定请求未发出。日志创建后从同一文件描述符校验精确 ID、项目和主会话元数据，再抽取用量；没有回执则记录 unknown。预算拒绝发生在预留前，不消耗该会话的首次投递资格。
+
+结算时，原生日志读取报错、费用无法换算、事件 ID 无法去重或 JSON 超过解析器嵌套上限时，账本记录 `usage_status=invalid`、`cost_status=unknown` 和一次请求，保留本轮实际退出状态。记账成功后才释放预留。账本写入失败会向调用方报错并保留预留，同一 token 重试只入账一次。
 
 ### Codex 原生 Unix 入口
 

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Offline reviewer regressions: fake node/codex only, no provider calls."""
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import chdir
+import unittest
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(os.environ.get('CK_AUDIT_SOURCE', Path(__file__).resolve().parent.parent))
@@ -384,6 +389,84 @@ except SystemExit:
         result = self.invoke(self.envelope('BUGS: 0'), lane='auto', rc=41, final='BUGS: 0')
         self.assertEqual(result.returncode, 41)
         self.assertEqual([call['kind'] for call in self.calls()], ['codex'])
+
+    def test_interactive_review_requires_attached_worker_without_cli_fallback(self):
+        result = self.invoke(lane='codex-tui', changes={'TMUX_PANE': ''})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('attached', result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_interactive_redraw_waits_for_same_empty_input_and_refuses_session_change(self):
+        module = runpy.run_path(str(ROOT / 'ck-tui-review.py'))
+        wait = module['wait_for_input']
+        binding = Mock()
+        binding.source.return_value = '/missing'
+        ready = Mock(side_effect=[False, True])
+        owner = Mock()
+        with patch.dict(wait.__globals__, composer_empty=ready), patch('time.sleep'):
+            wait(owner, binding, '/missing', '%32')
+            self.assertEqual(owner.call_count, 2)
+            binding.source.return_value = '/different'
+            with self.assertRaises(ValueError):
+                wait(owner, binding, '/missing', '%32')
+        with patch.dict(wait.__globals__, composer_empty=lambda p: False), patch('time.sleep'):
+            binding.source.return_value = '/missing'
+            with self.assertRaises(ValueError):
+                wait(owner, binding, '/missing', '%32')
+
+    def test_interactive_wait_does_not_reserve_usage_until_composer_ready(self):
+        run = runpy.run_path(str(ROOT / 'ck-tui-review.py'))['run']
+        binding, usage = Mock(), Mock()
+        binding.source.return_value = str(self.root / 'not-created.jsonl')
+        binding.current.return_value = dict(state='bound', new_thread=True)
+        session = dict(Binding=Mock(return_value=binding), birth=Mock(return_value='stamp'))
+        def tm(*args, **kwargs):
+            if args[0] == 'split-window': return '%32 404'
+            if args[0] == 'capture-pane': return '› Ask Codex to do anything\n'
+            return ''
+        ready = Mock(side_effect=[True, False, False])
+        with chdir(self.root), patch.dict(os.environ, TMUX='fixture', TMUX_PANE='%21'), patch.dict(
+                run.__globals__, tm=tm, session=session, attached=Mock(return_value='exact-worker'),
+                display=Mock(return_value='%32 404 0'), composer_empty=ready), patch(
+                'time.monotonic', side_effect=[0, 1, 91]):
+            with self.assertRaisesRegex(ValueError, 'readiness timed out'):
+                run('review', self.evidence, usage)
+        usage.begin.assert_not_called()
+        usage.finish_native.assert_not_called()
+
+    def test_interactive_slow_redraw_recovers_before_shared_deadline(self):
+        wait = runpy.run_path(str(ROOT / 'ck-tui-review.py'))['wait_for_input']
+        binding = Mock(); binding.source.return_value = '/missing'
+        ready = Mock(side_effect=[False] * 16 + [True])
+        with patch.dict(wait.__globals__, composer_empty=ready), patch('time.sleep'):
+            wait(Mock(), binding, '/missing', '%32')
+        self.assertEqual(ready.call_count, 17)
+
+    def test_interactive_verdict_pins_turn_thread_input_and_read_only_context(self):
+        read = runpy.run_path(str(ROOT / 'ck-tui-review.py'))['turn_result']
+        def event(kind, **kwargs):
+            return dict(type='event_msg', payload=dict(type=kind, turn_id='t', **kwargs))
+        events = [event('task_started'),
+                  dict(type='turn_context', payload=dict(turn_id='t', sandbox_policy={'type': 'read-only'})),
+                  event('item_completed', thread_id='s', item=dict(type='UserMessage',
+                        content=[dict(type='text', text='Review my leaf')])),
+                  event('task_complete', last_agent_message='clear\nBUGS: 0')]
+        def check(rows):
+            return read(rows, 's', 'Review my leaf', read_only=True)
+        self.assertEqual(check(events), 'clear\nBUGS: 0')
+        self.assertIsNone(check(events[:-1]))
+        for i, key, value in [(3, 'error', {'message': '403'}), (3, 'turn_id', 'other'),
+                              (1, 'sandbox_policy', {'type': 'workspace-write'}),
+                              (2, 'thread_id', 'other'), (2, 'item', dict(type='UserMessage',
+                               content=[dict(type='text', text='wrong goal')]))]:
+            bad = json.loads(json.dumps(events))
+            bad[i]['payload'][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check(bad)
+        for bad in (events[1:], events[:1] + events[2:], events + events, events + [event('error')],
+                    events + [event('task_started')], events[:2] + events[3:]):
+            with self.assertRaises(ValueError):
+                check(bad)
 
     def test_lane_precedence_and_invalid_config(self):
         (self.root / '.codingkeeper').mkdir()

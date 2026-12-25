@@ -19,33 +19,52 @@ for _prefix in ('/tmp/', '/private/tmp/', '/var/tmp/', '/private/var/tmp/',
         raise SystemExit(f'DESKTOP ALIGNMENT FAIL: 桌面栏 tmpPrefixes 缺 {_prefix} — 与 shell 守卫漂移')
     if f'{_prefix}*' not in (repo / 'ck-common.sh').read_text():
         raise SystemExit(f'DESKTOP ALIGNMENT FAIL: shell 守卫缺 {_prefix}* — 桌面栏已支持而 shell 缺失')
+if '加任务到 queue.md 或 ck resume 复燃' in source:
+    raise SystemExit('FAIL: paused projects must not be described as needing new tasks')
 source += r'''
 let delegate = AppDelegate()
 func check(_ value: Bool, _ text: String) {
     if !value { fputs("FAIL: " + text + "\n", stderr); exit(1) }
 }
 switch CommandLine.arguments[1] {
+case "counts":
+    check(delegate.compactState(expanded: false, flashing: false, hovering: false, active: 3, pending: 0) == "counts", "running alone must keep the counter visible")
+    check(delegate.compactState(expanded: false, flashing: false, hovering: false, active: 0, pending: 0) == "idle", "no tasks should collapse")
+    check(delegate.compactState(expanded: false, flashing: false, hovering: false, active: 0, pending: 2) == "counts", "pending must stay visible")
+    check(delegate.compactState(expanded: false, flashing: false, hovering: true, active: 0, pending: 0) == "counts", "hover must keep counts available")
+    check(delegate.compactState(expanded: false, flashing: true, hovering: false, active: 2, pending: 1) == "flashStart", "start flash must retain its title")
+    check(delegate.compactState(expanded: true, flashing: true, hovering: true, active: 2, pending: 1) == "expanded", "user expansion takes priority")
+    delegate.lastCountsModel = [("codex", 5, 3), ("zcode", 2, 11), ("pi", 0, 2)]
+    check(delegate.runningTotal == 7 && delegate.runningLabel == "燃烧中 7", "total includes active tasks across tools, excluding paused and waiting")
+    delegate.lastCountsModel = [("codex", 0, 3)]
+    check(delegate.runningLabel == "燃烧中 0", "a pause must never be shown as running")
 case "duration":
     check(delegate.duration(1e100) == "—", "future timestamps must not overflow Int")
     check(delegate.duration(.infinity) == "—", "infinity must not overflow Int")
     check(delegate.duration(.nan) == "—", "NaN is invalid")
-case "waiting_window", "waiting_quota", "backoff", "waiting_fuel", "waiting_interaction", "waiting_provider":
+case "waiting_window", "waiting_quota", "backoff", "waiting_fuel", "waiting_interaction", "waiting_provider", "waiting_transport":
     let status = delegate.readStatus(CommandLine.arguments[2])
     check(status.waiting, "waiting phases must be recognized by the panel")
     check(!status.running, "waiting phases must never count as running, even with a fresh active heartbeat")
     let message = delegate.waitingDescription(status)
-    let expected = ["waiting_window": "等待", "waiting_quota": "等待上游额度", "backoff": "重试等待", "waiting_fuel": "等待新任务", "waiting_interaction": "用户正在交互", "waiting_provider": "等待 provider 配置变更"][CommandLine.arguments[1]]!
+    let expected = ["waiting_window": "等待", "waiting_quota": "等待上游额度", "backoff": "重试等待", "waiting_fuel": "等待新任务", "waiting_interaction": "用户正在交互", "waiting_provider": "等待 provider 配置变更", "waiting_transport": "等待本地重连"][CommandLine.arguments[1]]!
     check(message.hasPrefix(expected), "waiting state must show its Chinese reason")
-    if !["waiting_fuel", "waiting_interaction", "waiting_provider"].contains(CommandLine.arguments[1]) {
+    if !["waiting_fuel", "waiting_interaction", "waiting_provider", "waiting_transport"].contains(CommandLine.arguments[1]) {
         check(message.contains(":"), "a valid next_run_at must show its local clock time")
     }
-    if ["waiting_interaction", "waiting_provider"].contains(CommandLine.arguments[1]) {
+    if ["waiting_interaction", "waiting_provider", "waiting_transport"].contains(CommandLine.arguments[1]) {
         check(!message.contains(":"), "human interaction/provider changes cannot promise a fixed resume time")
     }
     check(delegate.waitingSummary([status]) == message, "the small banner must directly explain waiting")
     var running = AppDelegate.ProjStatus()
     running.running = true
     check(delegate.waitingSummary([status, running]).isEmpty, "mixed running tools must not claim global waiting")
+case "park_transport", "park_recheck", "park_auto", "park_manual", "park_custom":
+    let status = delegate.readStatus(CommandLine.arguments[2])
+    let message = status.pauseDescription
+    let expected = ["park_transport": "本地连接中断", "park_recheck": "回执", "park_auto": "自动挂起", "park_manual": "人工暂停", "park_custom": "ck status"][CommandLine.arguments[1]]!
+    check(status.parked && !status.running && !status.waiting, "halt overrides prior phase")
+    check(message.contains(expected) && !message.contains("queue.md") && !message.contains("private"), "pause guidance must use the actual cause and avoid raw text")
 case "waiting_manual_halt", "waiting_stale":
     let status = delegate.readStatus(CommandLine.arguments[2])
     check(!status.waiting && !status.running, "a manual halt or stale heartbeat must override old waiting state")
@@ -122,13 +141,18 @@ with tempfile.TemporaryDirectory(prefix='ck-desktop-test-') as temp:
     binary = root / 'desktop-audit'
     subprocess.run(['swiftc', '-module-cache-path', os.environ.get('SWIFT_MODULECACHE_PATH', str(root / 'modules')), str(swift), '-o', str(binary)], check=True)
     failures = 0
-    for mode in ('duration', 'future', 'large', 'fifo', 'hit', 'waiting_window', 'waiting_quota', 'backoff', 'waiting_fuel', 'waiting_interaction', 'waiting_provider', 'waiting_invalid', 'working', 'halted', 'waiting_manual_halt', 'waiting_stale'):
+    for mode in ('counts', 'park_transport', 'park_recheck', 'park_auto', 'park_manual', 'park_custom', 'duration', 'future', 'large', 'fifo', 'hit', 'waiting_window', 'waiting_quota', 'backoff', 'waiting_fuel', 'waiting_interaction', 'waiting_provider', 'waiting_transport', 'waiting_invalid', 'working', 'halted', 'waiting_manual_halt', 'waiting_stale'):
         project = root / mode
         kd = project / '.codingkeeper'
         kd.mkdir(parents=True)
         status = kd / 'status.json'
-        if mode in ('waiting_window', 'waiting_quota', 'backoff', 'waiting_fuel', 'waiting_interaction', 'waiting_provider'):
+        if mode in ('waiting_window', 'waiting_quota', 'backoff', 'waiting_fuel', 'waiting_interaction', 'waiting_provider', 'waiting_transport'):
             status.write_text(json.dumps({'phase': mode, 'active': True, 'ts': time.time(), 'next_run_at': time.time()+3600}))
+        elif mode.startswith('park_'):
+            status.write_text(json.dumps({'phase': 'waiting_fuel', 'active': True, 'ts': time.time()}))
+            reasons = {'park_transport': 'transport lost; work preserved', 'park_recheck': 'worker recheck mismatch',
+                       'park_auto': 'automatic runner park', 'park_manual': 'operator pause', 'park_custom': 'private'}
+            (kd / 'loop.halt').write_text(reasons[mode] + '\n')
         elif mode in ('waiting_manual_halt', 'waiting_stale'):
             age = 180 if mode == 'waiting_stale' else 0
             status.write_text(json.dumps({'phase': 'waiting_window', 'active': True, 'ts': time.time()-age, 'next_run_at': time.time()+3600}))

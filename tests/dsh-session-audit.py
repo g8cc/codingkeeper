@@ -79,6 +79,14 @@ class DshSessionAudit(unittest.TestCase):
                 self.assertNotEqual(self.turn(events).returncode, 0)
                 self.assertEqual(self.session.read_text(), SID + '\n')
 
+    def test_limit_after_wrong_session_cannot_authorize_a_handoff(self):
+        self.session.write_text(SID + '\n')
+        error = {'type': 'error', 'error': {'code': 'session_turn_limit_exceeded'}}
+        result = self.turn([self.events(OTHER)[0], error], rc=1)
+        self.assertNotIn('CK_ERROR_CLASS: session_limit', result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.session.read_text(), SID + '\n')
+
     def test_only_final_answer_is_accepted(self):
         for records in (self.events(text=''), self.events()[:-1],
                         self.events() + [dict(type='final', text='')],

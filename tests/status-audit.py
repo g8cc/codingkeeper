@@ -28,6 +28,28 @@ class StatusAudit(unittest.TestCase):
         return subprocess.run([str(ROOT / 'ck'), 'status'], env=self.env,
                               capture_output=True, text=True, timeout=5)
 
+    def test_transport_wait_is_not_a_provider_change_or_a_running_task(self):
+        import time
+        (self.state / 'loop.pid').write_text(str(os.getpid()))
+        (self.state / 'status.json').write_text(json.dumps(dict(phase='waiting_transport', active=True, ts=time.time())))
+        self.assertIn('等待本地重连', self.status().stdout)
+        (self.state / 'loop.halt').write_text('operator pause')
+        self.assertIn('人工暂停', self.status().stdout)
+
+    def test_status_preserves_halts_and_identifies_stale_waiting(self):
+        halt = self.state / 'loop.halt'
+        (self.state / 'status.json').write_text('{"phase":"waiting_fuel","ts":1}')
+        for reason, expected in [('review changed candidate', '先核对'), ('operator pause', '人工暂停'),
+                                 ('session turn limit', '会话轮次'),
+                                 ('automatic runner park', '自动挂起'),
+                                 ('transport lost; work preserved', '本地连接中断')]:
+            with self.subTest(reason=reason):
+                halt.write_text(reason)
+                self.assertIn(expected, self.status().stdout)
+                self.assertEqual(halt.read_text(), reason)
+        halt.unlink()
+        self.assertIn('状态待确认', self.status().stdout)
+
     def test_fifo_state_files_do_not_block_other_projects(self):
         other = self.world / 'other-project'
         (other / '.codingkeeper').mkdir(parents=True)

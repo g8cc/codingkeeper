@@ -5,6 +5,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -40,6 +41,17 @@ def read(path, limit=1024 * 1024, tail=False):
 def status_fresh(status, now):
     timestamp = status.get('ts')
     return type(timestamp) in (int, float) and -5 <= now - timestamp <= 120
+
+
+PENDING_LABELS = {'decision': '待决策', 'review': '待复核', 'unclassified': '待分类'}
+
+
+def pending_kind(task):
+    if re.match(r'^DECISION-[A-Z0-9]+(?:-[A-Z0-9]+)*\b', task, re.I):
+        return 'decision'
+    if re.match(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9]+(?=$|[\s:：])', task, re.I):
+        return 'review'
+    return 'unclassified'
 
 
 def project_report(project, since):
@@ -79,7 +91,14 @@ def project_report(project, since):
         except (OSError, ValueError, UnicodeError) as error:
             result['errors'].append(str(error))
     result['accepted_count'] = len(result['accepted'])
+    # Preserve the legacy review-needed list and total for JSON consumers.
     result['decision_count'] = len(result['decisions'])
+    pending = {kind: [] for kind in PENDING_LABELS}
+    for task in result['decisions']:
+        pending[pending_kind(task)].append(task)
+    result['pending'] = pending
+    result['pending_counts'] = {kind: len(tasks) for kind, tasks in pending.items()}
+    result['halt_guidance'] = leaf.halt_guidance(result['halt'])
     return result
 
 
@@ -115,19 +134,21 @@ def main():
     else:
         print(f'CodingKeeper 晨报 · 最近 {args.hours} 小时')
         for item in report['projects']:
-            print(f"\n{item['project']} · 已验收 {item['accepted_count']} · 待决策 {item['decision_count']} · 待执行 {item['ready']}")
+            counts = ' · '.join(f"{label} {item['pending_counts'][key]}" for key, label in PENDING_LABELS.items())
+            print(f"\n{item['project']} · 已验收 {item['accepted_count']} · {counts} · 待执行 {item['ready']}")
             if item['configured_packs']:
                 print('  配置领域: ' + '、'.join(packs.PACKS[name][0] for name in item['configured_packs']))
             status = item['status']
             if item['halt']:
-                print('  阻塞/暂停: ' + item['halt'])
+                print('  阻塞/暂停: ' + item['halt_guidance'])
             elif status:
                 stale = not item['status_fresh']
                 print('  状态: ' + str(status.get('phase', 'unknown')) + (' (状态已陈旧)' if stale else ''))
             for line in item['accepted'][-20:]:
                 print('  成果: ' + line)
-            for decision in item['decisions'][:20]:
-                print('  待决策: ' + decision.replace('\n', '\n    '))
+            for kind, label in PENDING_LABELS.items():
+                for task in item['pending'][kind][:20]:
+                    print('  ' + label + ': ' + task.replace('\n', '\n    '))
             for error in item['errors']:
                 print('  读取问题: ' + error)
         for error in errors:

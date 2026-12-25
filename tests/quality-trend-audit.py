@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """质量退化遥测的回归: journal 解析 / 逐日聚合 / 阈值告警。"""
 import importlib.util
-import json
 import tempfile
 import unittest
 from pathlib import Path

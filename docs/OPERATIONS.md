@@ -12,6 +12,22 @@
 - 同一项目多个 TUI 会话且没有准确进程文件证据时，自动流程不猜“最新会话”。保留任务并先确认目标 pane/session；不要通过缩短 mtime 窗口或手工勾选 done 绕过归属检查。
 - 本轮源码修复不自动更新运行中的 watchdog/daily；部署与真实用户验收仍按 [发布流程](RELEASE.md) 执行。
 
+### 断线、挂起和缺燃料如何区分
+
+1. `ck prompts list` 列出项目生效的方向，`ck prompts packs` 区分已启用和可选包。`ck fuel` 反映模型用量。空队列启用 `CODEXC_LOOP_IDLE=1` 后可以继续轮换。只有 `waiting_fuel` 才表示正在等新方向、源码变化或定时重查。
+2. 终端出现 `Automatic reconnect failed`、重连超时或会话不可用时，控制器先进入 `waiting_transport`，只在原 pane、原 owner、原线程、输入框为空且没有人工暂停时自动维护中继并有限重试 `Ctrl-R`。草稿、用户输入、人工暂停、pane 归属变化都会阻止自动按键；启动或正常切换线程时的短暂等待不触发断线暂停。
+3. 连接恢复后，控制器会先读取原线程的完成回执，再决定进入 gate/review；不会因为恢复就重发原工单。自动重连采用有界退避并持续处于 `waiting_transport`，期间不消耗燃料、不投递新任务；人工暂停不会被自动删除。只有人工暂停或完整性/验收错误才写入永久 `loop.halt`。
+4. 控制器重启时会先扫描当前 active leaf 与最近 worker/repair reservation：若原回合已完整结束且候选未变，自动进入 gate；若仍在运行、输入框有草稿、出现后续人工对话或证据不一致，则等待或停炉，不投喂新任务。手工 `CODEXC_RECHECK_TURN` 仍可用于历史/复杂场景。
+5. 已完成但尚未验收的 Codex 交互回合，可在重新启动循环时设置 `CODEXC_RECHECK_TURN` 为最近一次 worker 或 repair 的预约 token。控制器只认同项目、同线程、同一输入和候选的完成回执，再执行真实门禁和独立审查。遇到 `worker recheck mismatch` 时保留现场，检查工作区与回执，不要直接重新投喂。
+
+如果原回执后另有人工对话，默认拒绝恢复。维护者逐轮核对所有对话已经结束、当前输入框为空、原候选未变后，才可显式使用 `token@sha256`。摘要覆盖从预约的 `native.cursor` 字节到当前文件末尾的原始字节。仅原回合的完成消息可写入工单证据，后续人工回复不能充当完成回执。恢复过程中新增内容、未完成回合或指纹变化都会阻止验收。不要把这个一次性参数写入长期配置。
+
+### 服务商拒绝非交互审查
+
+- 明确的客户端策略 `403` 不再作为“缺少 BUGS 行”反复重试。Codex TUI 会暂停并记录 `review requires interactive client`，保留当前任务、候选和审查预算；其他 403 不会被误分类，也不会因此自动切换供应商。
+- 允许使用交互审查的 Codex TUI 项目可在 `~/.codingkeeper/codex-tui-review.projects` 中每行登记一个项目物理绝对路径。仅对明确登记的 Codex TUI 循环有效；审查在附着 worker 的 tmux 内新开只读 pane，并核验真实 turn、线程、输入与用量。显式 `CODEXC_REVIEW_CMD` 优先，其他工具和未登记项目不变。
+- 只有显式恢复时才重新打开自动停靠的任务。重新启动后，项目 allowlist 会重新选择交互审查车道；面板任务阶段应区分 `gate`、`review` 和 `repair`，`active` 数字不是验收回执。
+
 ## 一、总览：两条通道，一套验收
 
 ```
@@ -89,6 +105,7 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
 
 | 情况 | 处理 |
 |---|---|
+| `session_turn_limit_exceeded` | watcher 停止自动 continue。受管 Codex 可用 `/new` 续接同一工单，内置 ZCode/dsh 可更换项目会话。每张工单最多一次，详见 [会话轮次耗尽](PROVIDER-RECOVERY.md) |
 | 429 / 502 / 断流 / **模型容量满** 等瞬时错误 | 自动发 continue（冷却 10s，上限 30 次） |
 | usage limit / 订阅额度类 | 原 provider 配置不变时不发送 continue；等待窗口重置，或更新有效 provider 配置后由恢复流程续接 |
 | 错误来源 | 每工具不同: codex=rollout 尾部 task_complete.error；claude=JSONL `isApiErrorMessage`(内置重试耗尽后)；pi=`stopReason:"error"`；opencode=opencode.db 错误 assistant 行 |
@@ -99,6 +116,8 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
 `exceeded retry limit, last status: 429 Too Many Requests` 属于瞬时错误，可自动 continue；订阅/额度类错误仍优先阻止重试。启动或更换 watcher 默认跳过已有历史错误，避免对旧失败反复下发。源码修复不会替换已经运行的 Bash watcher；现有会话需切换到新 watcher 后才处理后续新错误，当前已停住的任务需要明确选择续跑。
 
 新运行时还支持 [provider 配置切换恢复](PROVIDER-RECOVERY.md)：额度、认证或连接失败后，若用户已配置新的有效 provider，四种 TUI 会在同一 pane 续接原会话，ZCode/dsh 保留原任务和 session 后恢复。没有配置变化仍遵守额度禁重试；草稿、手动 halt 和 headless 运行窗口优先。`CODEXC_PROVIDER_RECOVERY=0` 可禁用，连续配置切换默认上限 2 次。
+
+`ck status` 优先显示 `loop.halt` 的原因及核对建议。等待快照过期或找不到对应活动进程时显示“状态待确认”。`ck morning --project .` 可以只读核查本项目的暂停原因和待处理项。
 
 ### 运行器自身
 
@@ -164,15 +183,15 @@ idle(队列取任务) ──投喂──▶ task(work → gate → review) ─�
 ### 终端内横幅（tmux 窗格顶部）
 runner 运行时在所在 tmux 窗格顶部常驻一行横幅，随状态机实时刷新:
 `📋 任务 ｜ 队列剩余 n │ 执行中` → `🔍 独立审查中` → `✅ 已验收` → `⛔ 已挂起`。
-关闭: `CODEXC_BANNER=0`。
+`CODEXC_BANNER=0` 只关闭 tmux 横幅，桌面状态与心跳仍会更新。
 
 ### 桌面任务面板（CodingKeeperBar，单一状态机）
 
-屏幕顶边居中的任务面板，渲染状态按优先级: **展开 > 闪现 > (悬停∨待处理)=计数 > 空闲**:
+屏幕顶边居中的任务面板，渲染状态按优先级: **展开 > 闪现 > (运行∨悬停∨待处理)=计数 > 空闲**:
 
 1. **空闲** — 透明收起（保留顶边悬停区域，无文字）
-2. **悬停/待处理** — 弹出状态计数（品牌 logo + 转圈运行数 + 暂停待处理数）
-3. **闪现** — 透明背景任务提示 4s（同一事件 10s 去重），自动收回
+2. **运行/悬停/待处理** — 顶部居中显示「燃烧中 N」和各工具运行、待处理数。N 汇总心跳新鲜且正在执行、测试或审查的项目，排除暂停、等待和陈旧状态。
+3. **闪现** — 保留燃烧总数，透明背景任务提示 4s（同一事件 10s 去重），自动收回
 4. **待处理常驻** — ⛔ 停止 / ⏸ 循环挂起时计数常驻，背景透明，直到处理
 5. **点击展开** — 任务卡片表格（状态色点 + 工具·项目 + 时长/完成时刻 + 任务文本），封顶半屏滚动；仅展开时显示毛玻璃底板
 
@@ -224,7 +243,7 @@ ZCode 的窗口不改变 `codexc-daily`（该入口仅负责 Codex）的调度�
 
 - `ck leaves --registry`：离线结构检查。错误返回非零，质量提示需要结合源码判断；不会跑 gate/worker。
 - `zcodec run`：默认只执行 ready 队列；设置 `CODEXC_LOOP_IDLE=1` 才轮换工程 Prompt 持续 burn。占位 gate 直接挂起。正式 gate 的业务覆盖仍由项目维护者负责，不能从任意 shell 代码自动证明。
-- `ck-init-furnace` 生成的渐进式 gate 在项目根目录发现 `pyproject.toml`、`pytest.ini` 或 `setup.cfg` 时运行 `python3 -m pytest -q`。收集出错、零测试或断言失败都会阻止验收，gate 日志保留 pytest 的诊断。脚手架会保留已有 gate，如需修正旧模板，请在项目的 `.codingkeeper/gate.sh` 中将 `--collect-only` 条件块替换为直接运行测试的命令，并保留 `set -e`。
+- `ck init`、`codexc-headless init` 和 `ck-init-furnace` 在初始化时探测项目测试命令。没有测试时生成会失败的占位 gate，需先配置 `.codingkeeper/gate.sh`。后续才新增测试时也请手动更新。核对脚本包含真实命令和 `set -e`，运行后检查退出码。已有队列及 gate 保持原样。严格模式会拦截旧版官方渐进式模板，迁移前先备份。`ck-init-furnace` 仍接受显式测试命令。
 - 续行必须缩进；待依赖的任务放 `## blocked`，已实现但缺验收的任务放 `## review-needed`。runner 不自动把依赖当完成。
 - `.codingkeeper/acceptance.pending.json` 是未提交完的验收事务。恢复会核对队列前/后内容并幂等补齐 journal/receipt；队列已被外部修改则停住供核对。不要随意删除它或手工勾选以绕过失败。
 - `.codingkeeper/evidence/<id>/` 保留任务基线、候选、输出与 receipt；blobs 按内容去重复用。内容 blob 上限 16 MiB/文件、128 MiB/快照；超限文件仍流式记录完整哈希和元数据，缺内容时明确省略文本 diff。50,000 路径上限仍会停止；不能静默忽略文件。已验收历史默认保留最近 50 份，活动/pending/未验收证据和 journal 保留，见 [改进燃料](FUEL.md)。
@@ -243,4 +262,4 @@ headless worker、gate、reviewer 使用独立的受管进程组。阶段结束�
 
 ## 改进燃料与晨报
 
-内置目录为45类通用改进燃料及17包/85类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。每种燃料都附带适用时检查新手能否独立完成首个有用结果的共同约定，`onboarding` 方向从干净环境检查首次安装、配置到首个成功结果，`guided-onboarding` 检查安装配置完成后核心操作的分步引导。显式设置 CODEXC_LOOP_IDLE=1 的运行实例才会在队列空时持续轮换；两遍无改动后在线等待，默认每小时复查。等待燃料时，ready 队列与燃料变化每轮检查，源码指纹默认每60秒复查；可用 CODEXC_SOURCE_RECHECK=0 改为每轮复查。待人类决策的事项用 ck propose --file decision.md 记录到 review-needed，早晨 ck morning 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和[领域指南](FUEL-DOMAINS.md)，回归结果见[领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。
+内置目录为45类通用改进燃料及19包/95类领域燃料，领域默认不启用，Agent读取实际能力后选择；具体成果称为改进工单。每种燃料都附带适用时检查新手能否独立完成首个有用结果的共同约定，`onboarding` 方向从干净环境检查首次安装、配置到首个成功结果，`guided-onboarding` 检查安装配置完成后核心操作的分步引导。显式设置 CODEXC_LOOP_IDLE=1 的运行实例才会在队列空时持续轮换；两遍无改动后在线等待，默认每小时复查。等待燃料时，ready 队列与燃料变化每轮检查，源码指纹默认每60秒复查；可用 CODEXC_SOURCE_RECHECK=0 改为每轮复查。待人类决策的事项用 ck propose --file decision.md 记录到 review-needed，早晨 ck morning 汇总。完整规则、目录与保留策略见 [FUEL.md](FUEL.md) 和[领域指南](FUEL-DOMAINS.md)，回归结果见[领域扩展复审](AUDIT-FUEL-EXTENSION-2026-11-12.md)。

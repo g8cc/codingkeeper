@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import subprocess
 import sys
@@ -52,8 +53,8 @@ def lane_for(argument):
     if value is None:
         config = Path('.codingkeeper/review-lane')
         value = read_bounded(config, 32).decode('utf-8').strip() if config.exists() else 'zcode'
-    if value not in ('zcode', 'codex', 'auto'):
-        raise ReviewError('review lane must be zcode, codex, or auto')
+    if value not in ('zcode', 'codex', 'codex-tui', 'auto'):
+        raise ReviewError('review lane must be zcode, codex, codex-tui, or auto')
     return 'codex' if value == 'auto' else value
 
 
@@ -91,7 +92,7 @@ def build_prompt(task, directory, manifests, lane):
         'baseline_head': manifests['baseline']['head'],
         'candidate_head': manifests['candidate']['head'],
     }
-    if lane == 'codex':
+    if lane in ('codex', 'codex-tui'):
         inspection = (
             'Read-only shell inspection of the captured files is allowed, for example '
             'cat, sed -n or rg. Use commands only to read the named manifests, diff, '
@@ -116,7 +117,8 @@ def build_prompt(task, directory, manifests, lane):
         'blobs; read relevant candidate source only when needed to assess the goal. '
         'For a no-change candidate, verify the goal against the candidate and existing evidence; '
         'an empty diff alone is not proof of completion. Gate output, when present, is in '
-        'gate-*.log under the evidence directory. Distinguish an unexecuted check from a pass.\n'
+        'gate-*.log under the evidence directory. Read the latest worker-final-*.log, if present, '
+        'as the worker report, not independent proof. Distinguish an unexecuted check from a pass.\n'
         'This is inspection only. ' + inspection
         + 'Do not write, edit, delete, commit or '
         'create anything, including plan files, tests, queues, configuration or evidence. '
@@ -160,6 +162,9 @@ def usage_leaf(directory):
 
 def run_cli(lane, prompt, directory, task=None):
     usage = usage_api()
+    if lane == 'codex-tui':
+        adapter = runpy.run_path(str(Path(__file__).resolve().with_name('ck-tui-review.py')))
+        return 0, adapter['run'](prompt, directory, usage)
     attempt = None
     with tempfile.TemporaryDirectory(prefix='codexc-review-') as temporary:
         work = Path(temporary)
@@ -181,7 +186,6 @@ def run_cli(lane, prompt, directory, task=None):
             source = prompt.encode('utf-8')
         cleanup = None
         if lane == 'zcode':
-            import runpy
             cleanup = runpy.run_path(str(Path(__file__).resolve().with_name('ck-zcode-cleanup.py')))
         tracked = False
         if usage is not None:
@@ -318,7 +322,7 @@ def terminate_for_cleanup(signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--lane', choices=('zcode', 'codex', 'auto'))
+    parser.add_argument('--lane', choices=('zcode', 'codex', 'codex-tui', 'auto'))
     args = parser.parse_args()
     try:
         lane = lane_for(args.lane)
@@ -339,7 +343,7 @@ def main():
             return rc
         print(validate_response(response))
         return 0
-    except (ReviewError, OSError, ValueError, UnicodeError, RecursionError) as error:
+    except (ReviewError, OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError) as error:
         print('[review-leaf] rejected: ' + str(error), file=sys.stderr)
         return 65
 

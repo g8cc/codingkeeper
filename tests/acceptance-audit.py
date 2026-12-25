@@ -5,7 +5,6 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(os.environ.get('CK_AUDIT_SOURCE', Path(__file__).resolve().parent.parent))

@@ -35,12 +35,11 @@ class HeadlessProviderAudit(unittest.TestCase):
         source = (ROOT / 'codexc-headless').read_text().rsplit('\ncase "${1:-}" in', 1)[0]
         source = '\n'.join('. ' + shlex.quote(str(ROOT / 'ck-common.sh'))
                            if line.startswith('. "$(dirname') else line for line in source.splitlines())
-        # The adapter config parser has its own audit. Control only its public
-        # fingerprint/error outputs here, while running real supervised workers.
+        # Stub adapter discovery and configuration only. Run the production
+        # error classifier for both provider recovery and session rollover.
         stubs = r'''
 headless_provider_tool() { case "${CODEXC_HEADLESS_CMD:-}" in *zcode-worker*) printf zcode;; *dsh-worker*) printf dsh;; *) return 1;; esac; }
 headless_provider_fingerprint() { cat provider; }
-headless_provider_error() { grep -Eq 'CK_ERROR_CLASS: (auth|quota|transient)' "$1"; }
 sleep() { command sleep .03; }
 ''' if adapter_stubs else '\nsleep() { command sleep .03; }\n'
         process = subprocess.Popen(['/bin/bash', '-c', source + '\n' + stubs + body],
@@ -129,6 +128,19 @@ headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
         out = self.shell(self.worker(failure='unknown') + 'headless_turn task .codingkeeper/out; printf "rc=%s" "$?"\n')
         self.assertEqual(out, 'rc=1')
         self.assertEqual((self.world / 'calls').read_text().strip(), '1')
+
+    def test_limit_marker_is_distinct_from_configuration_and_transient_failures(self):
+        for message, expected in [('CK_ERROR_CLASS: session_limit\n', '1 0'),
+                                  ('CK_ERROR_CLASS: transient\n', '0 1'),
+                                  ('CK_ERROR_CLASS: quota\n', '0 1'),
+                                  ('CK_ERROR_CLASS: auth\n', '0 1'),
+                                  ('quoted CK_ERROR_CLASS: session_limit\n', '1 1'),
+                                  ('CK_ERROR_CLASS: unknown\n', '1 1')]:
+            with self.subTest(message=message):
+                (self.state / 'error').write_text(message)
+                output = self.shell('headless_provider_error .codingkeeper/error; printf "%s " "$?"\n'
+                                    'headless_provider_error .codingkeeper/error session_limit; printf "%s" "$?"\n')
+                self.assertEqual(output, expected)
 
     def test_unknown_worker_failure_with_task_network_words_is_not_a_provider_error(self):
         for text in ('failed to edit network.py: task timeout\nCK_ERROR_CLASS: unknown\n',
@@ -278,7 +290,11 @@ headless_turn task .codingkeeper/out; printf 'rc=%s;retries=%s' "$?" "${auto_res
 
     def test_interaction_blocks_restart_until_user_releases_turn(self):
         out = self.shell(self.worker() + r'''
-headless_provider_error() { touch block-recovery; grep -Eq 'CK_ERROR_CLASS: (auth|quota|transient)' "$1"; }
+eval "$(declare -f headless_provider_error | sed '1s/headless_provider_error/classify_error/')"
+headless_provider_error() {
+    classify_error "$@" || return 1
+    touch block-recovery
+}
 ck_interaction_check() { [ ! -f block-recovery ] || [ -f released ]; }
 sleep() {
     if [ ! -f released ] && [ -f .codingkeeper/status.json ] && grep -q waiting_interaction .codingkeeper/status.json; then
@@ -295,7 +311,11 @@ headless_turn task .codingkeeper/out; printf 'rc=%s' "$?"
 
     def test_window_blocks_restart_until_it_opens(self):
         out = self.shell(self.worker() + r'''
-headless_provider_error() { touch block-recovery; grep -Eq 'CK_ERROR_CLASS: (auth|quota|transient)' "$1"; }
+eval "$(declare -f headless_provider_error | sed '1s/headless_provider_error/classify_error/')"
+headless_provider_error() {
+    classify_error "$@" || return 1
+    touch block-recovery
+}
 ck_window_check() {
     if [ -f block-recovery ] && [ ! -f window-open ]; then
         CK_WINDOW_REASON=outside_window; CK_WINDOW_NEXT_OPEN=$(( $(date +%s) + 600 )); return 125

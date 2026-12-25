@@ -179,6 +179,13 @@ watch_and_run_tool() (  # subshell keeps the loop library's globals private
             active=0; started=0
             continue
         fi
+        if printf '%s' "$error" | python3 -c 'import runpy,sys; sys.exit(0 if runpy.run_path(sys.argv[1])["error_is_session_limit"](sys.stdin.read()) else 1)' "$SCRIPT_DIR/ck-provider.py"; then
+            ck_provider_event "$pane" "$follow_pid" "$rollout" "$token" clear || true
+            last_token="$token"; active=0; started=0
+            log "session turn limit reached; auto-continue suppressed ($tool)"
+            if declare -F write_status >/dev/null; then write_status "会话轮次已满，请新建对话后续接" 0 0; fi
+            continue
+        fi
         ck_provider_event "$pane" "$follow_pid" "$rollout" "$token" error "$error"
         [ "$?" != 75 ] || { last_token="$token"; continue; }
         if printf '%s\n' "$error" | grep -Eiq -- "$BLOCK_RE"; then
@@ -202,9 +209,11 @@ watch_and_run_tool() (  # subshell keeps the loop library's globals private
         pane_busy "$pane" && continue
         ck_provider_event "$pane" "$follow_pid" "$rollout" "$token" error "$error"
         [ "$?" != 75 ] || { last_token="$token"; continue; }
+        [ ! -e .codingkeeper/loop.halt ] || continue
         tmux send-keys -t "$pane" -l -- "$CODEXC_MESSAGE" || break
         sleep 0.4
         kill -0 "$follow_pid" 2>/dev/null && pane_alive "$pane" || break
+        [ ! -e .codingkeeper/loop.halt ] && ! pane_busy "$pane" || break
         tmux send-keys -t "$pane" Enter || break
         last_token="$token"; last_send="$now"; count=$((count + 1))
         log "auto-continue sent ($count/$CODEXC_MAX_CONTINUES)"

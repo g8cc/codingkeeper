@@ -206,6 +206,24 @@ print(len(calls))
         self.assertIn('credentials', entry['halt'])
         self.assertTrue(all(path.read_bytes() == data for path, data in before.items()))
 
+    def test_report_separates_review_and_decision_without_changing_legacy_json_counts(self):
+        queue = self.state / 'queue.md'
+        queue.write_text('## ready\n## review-needed\n- [ ] CK-01 inspect\n- [ ] DECISION-A decide\n- [ ] old text\n')
+        item = json.loads(self.cli('morning', '--project', '.', '--json').stdout)['projects'][0]
+        self.assertEqual(item['decision_count'], 3)
+        self.assertEqual(item['pending']['review'], ['CK-01 inspect'])
+        self.assertEqual(item['pending_counts'], {'decision': 1, 'review': 1, 'unclassified': 1})
+        output = self.cli('morning', '--project', '.').stdout
+        for label in ('待决策 1', '待复核 1', '待分类 1'):
+            self.assertIn(label, output)
+
+    def test_idle_contract_bounds_planning_and_does_not_offer_placeholder_evidence(self):
+        prompt = self.cli('prompts', 'show', 'product-flow').stdout
+        self.assertIn('最多比较三个候选', prompt)
+        self.assertIn('已有实现优先补验', prompt)
+        self.assertNotIn('<实际依据>', prompt)
+        self.assertEqual(prompt.count('TASK_RESULT: DONE (idle)'), 1)
+
     def test_morning_reports_an_invalid_project_without_hiding_other_projects(self):
         os.mkfifo(self.state / 'status.json')
         report = json.loads(self.cli('morning', '--json').stdout)

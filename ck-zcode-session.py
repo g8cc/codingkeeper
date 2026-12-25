@@ -255,23 +255,8 @@ def capture(path, out, err, resumed, command, disposable=None):
     return rc if rc >= 0 else 128 - rc
 
 
-def finish(path, out, resumed):
-    output = records(read_output(out))
-    response, sid, root, final = None, None, resumed, None
-    for record in output:
-        if not isinstance(record, dict):
-            continue
-        if record.get('type') in (None, 'result') and 'response' in record:
-            response, final = record['response'], record
-    if not isinstance(response, str) or not response.strip():
-        raise ValueError('missing final response')
-    if re.fullmatch(NOTICE, response.strip()):
-        reset = notice_reset_epoch(response)
-        print('zcode turn deferred: package quota is not active yet')
-        if reset:
-            print(f'CK_QUOTA_UNTIL: {reset}')
-        print('CK_ERROR_CLASS: quota')
-        return 75
+def response_identity(output, resumed):
+    root, sid = resumed, None
     for record in output:
         if metadata(record):
             candidate = record['sessionId']
@@ -280,6 +265,41 @@ def finish(path, out, resumed):
             if root and candidate != root:
                 raise ValueError('ZCode changed the resumed sessionId')
             root = sid = candidate
+    return sid
+
+
+def session_limit(output, diagnostic=''):
+    import runpy
+    limited = runpy.run_path(str(Path(__file__).resolve().with_name('ck-provider.py')))['error_is_session_limit']
+    return limited(diagnostic) or any(
+        limited(row.get('error') or row) for row in output
+        if isinstance(row, dict) and (row.get('type') == 'error' or row.get('error')))
+
+
+def finish(path, out, resumed):
+    output = records(read_output(out))
+    response, final = None, None
+    for record in output:
+        if not isinstance(record, dict):
+            continue
+        if record.get('type') in (None, 'result') and 'response' in record:
+            response, final = record['response'], record
+    # The gateway can attach a different ID to its package notice. Report
+    # the deferral without adopting that ID or treating it as a task result.
+    if isinstance(response, str) and re.fullmatch(NOTICE, response.strip()):
+        reset = notice_reset_epoch(response)
+        print('zcode turn deferred: package quota is not active yet')
+        if reset:
+            print(f'CK_QUOTA_UNTIL: {reset}')
+        print('CK_ERROR_CLASS: quota')
+        return 75
+    sid = response_identity(output, resumed)
+    if any(isinstance(row, dict) and (row.get('type') == 'error' or row.get('error')) for row in output):
+        if session_limit(output):
+            print('CK_ERROR_CLASS: session_limit')
+            return 75
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError('missing final response')
     if sid:
         write_session(path, sid)
         Path(str(path) + '.retry').unlink(missing_ok=True)
@@ -318,6 +338,11 @@ def main():
     if action == 'capture':
         out, err, resumed, *command = args
         return capture(path, Path(out), Path(err), resumed, command)
+    if action == 'check-limit':
+        resumed, diagnostic = args
+        output = records(read_output(path))
+        response_identity(output, resumed)
+        return 0 if session_limit(output, diagnostic) else 1
     if action == 'heal':
         return heal(path, args[0])
     if action == 'finish':

@@ -15,17 +15,55 @@ import traceback
 TERM_GRACE_SECONDS = 2.0
 
 
+if sys.platform == 'darwin':
+    import ctypes
+    import struct
+    # <sys/proc_info.h> proc_bsdinfo, including its two 64-bit start fields.
+    # Use the kernel snapshot directly. A busy Mac can stall *every* fork of ps.
+    _BSD = struct.Struct('=12I16s32s6I2Q')
+    _pidinfo = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidinfo
+    _pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    _pidinfo.restype = ctypes.c_int
+
+
 def birth(pid):
-    """Identify a still-live leader across PID reuse, without inspecting argv."""
+    """Return the existing lstart/proc identity without polling argv or spawning ps on macOS."""
+    if type(pid) is not int or pid <= 1 or pid > 2147483647:
+        raise ValueError('invalid process identity')
+    if sys.platform == 'darwin':
+        data = ctypes.create_string_buffer(_BSD.size)
+        ctypes.set_errno(0)
+        size = _pidinfo(pid, 3, 0, data, len(data))  # PROC_PIDTBSDINFO
+        if size != len(data):
+            error = ctypes.get_errno() or errno.EIO
+            raise OSError(error, os.strerror(error))
+        fields = _BSD.unpack(data.raw)
+        if fields[3] != pid or fields[1] == 5:  # SZOMB
+            raise ProcessLookupError(pid)
+        return time.ctime(fields[-2])
     statfile = Path('/proc') / str(pid) / 'stat'
-    if statfile.exists():
-        return statfile.read_text().rsplit(')', 1)[1].split()[19]
-    result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='],
-                            capture_output=True, text=True, timeout=3)
-    value = result.stdout.strip()
-    if not value:
+    if sys.platform.startswith('linux') or statfile.exists():
+        try:
+            fields = statfile.read_text().rsplit(')', 1)[1].split()
+        except FileNotFoundError:
+            raise ProcessLookupError(pid) from None
+        if fields[0] == 'Z':
+            raise ProcessLookupError(pid)
+        return fields[19]
+    result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'stat='],
+                            env=dict(os.environ, LC_ALL='C'), capture_output=True, text=True, timeout=3)
+    parts = result.stdout.split()
+    if result.returncode or len(parts) < 6:
+        os.kill(pid, 0)  # ESRCH is conclusive. An unavailable ps is not.
+        raise OSError(errno.EIO, 'cannot query process start time')
+    if parts[-1].startswith('Z'):
         raise ProcessLookupError(pid)
-    return value
+    return ' '.join(parts[:-1])
+
+
+def identity(pid):
+    # Session and usage records historically collapsed whitespace in ps output.
+    return ' '.join(birth(pid).split())
 
 
 def live_group(pgid):
@@ -109,8 +147,13 @@ def main():
             if time.monotonic() >= next_check:
                 try:
                     same_owner = birth(owner) == owner_birth
-                except (OSError, subprocess.SubprocessError):
+                except ProcessLookupError:
                     same_owner = False
+                except (OSError, subprocess.SubprocessError):
+                    # Retry an inconclusive query without killing a live group.
+                    # The owning runner still enforces its deadline and cleanup.
+                    next_check = time.monotonic() + 1
+                    continue
                 if not same_owner:
                     # SIGKILL cannot run the runner's EXIT trap or our finally
                     # blocks. Retire only this supervisor's registration before

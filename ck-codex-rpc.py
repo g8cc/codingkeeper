@@ -215,7 +215,7 @@ def close_socket(value):
 
 class Relay:
     """Private Unix byte relay. Each connection owns its RPC correlation state."""
-    def __init__(self, upstream, project, sessions, on_change):
+    def __init__(self, upstream, project, sessions, on_change, *, listener=None):
         self.upstream = str(upstream)
         self.project, self.sessions, self.on_change = project, sessions, on_change
         self.stop = threading.Event()
@@ -225,23 +225,28 @@ class Relay:
         self.epoch = 0
         self.errors = []
         self.temporary = None
-        self.listener = None
+        self.listener = listener
 
     def __enter__(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='ck-rpc-', dir='/tmp')
-        self.path = str(Path(self.temporary.name) / 's')
-        self.listener = socket.socket(socket.AF_UNIX)
         try:
-            self.listener.bind(self.path)
-            os.chmod(self.path, 0o600)
-            self.listener.listen(4)
+            if self.listener is None:
+                self.temporary = tempfile.TemporaryDirectory(prefix='ck-rpc-', dir='/tmp')
+                self.path = str(Path(self.temporary.name) / 's')
+                self.listener = socket.socket(socket.AF_UNIX)
+                self.listener.bind(self.path)
+                os.chmod(self.path, 0o600)
+                self.listener.listen(4)
+            else:
+                self.path = self.listener.getsockname()
             self.listener.settimeout(.2)
             self.acceptor = threading.Thread(target=self.accept, daemon=True)
             self.acceptor.start()
             return self
         except BaseException:
-            self.listener.close()
-            self.temporary.cleanup()
+            if self.listener is not None:
+                self.listener.close()
+            if self.temporary is not None:
+                self.temporary.cleanup()
             raise
 
     def accept(self):
@@ -264,7 +269,7 @@ class Relay:
                         for peer in pair:
                             close_socket(peer)
                     self.connections = {epoch: (client, backend)}
-                    self.on_change(dict(state='pending'))
+                    self.on_change(dict(state='pending', reconnect=epoch > 1))
                 def changed(record, own_epoch=epoch):
                     with self.lock:
                         if own_epoch == self.epoch:
@@ -310,6 +315,7 @@ class Relay:
         self.acceptor.join(timeout=6)
         for worker in self.workers:
             worker.join(timeout=3)
-        self.temporary.cleanup()
+        if self.temporary is not None:
+            self.temporary.cleanup()
         if self.acceptor.is_alive() or any(worker.is_alive() for worker in self.workers):
             raise RuntimeError('native RPC relay did not stop')

@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -13,13 +12,23 @@ import tempfile
 import time
 
 
+def resolved_path(path):
+    """An unreadable or cyclic candidate must not abort the whole selection."""
+    try:
+        return Path(path).resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):  # pathlib raises RuntimeError on loops before 3.13.
+        return None
+
+
 def codex_metadata(path, sessions=None):
     """Bounded, regular-file-only main-session metadata shared with daily."""
     path = Path(path)
     if path.suffix != '.jsonl':
         return None
-    if sessions is not None and not path.resolve().is_relative_to(Path(sessions).resolve()):
-        return None
+    if sessions is not None:
+        candidate, root = resolved_path(path), resolved_path(sessions)
+        if candidate is None or root is None or not candidate.is_relative_to(root):
+            return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as source:
@@ -39,14 +48,14 @@ def codex_metadata(path, sessions=None):
                 if not isinstance(meta, dict):
                     continue
                 origin = meta.get('source')
-                if isinstance(origin, dict) and 'subagent' in origin:
+                if meta.get('parentThreadId') or (isinstance(origin, dict) and 'subagent' in origin):
                     return None
                 if isinstance(origin, str) and origin.lower().startswith('subagent'):
                     return None
                 cwd = meta.get('cwd')
-                if isinstance(cwd, str) and cwd and Path(cwd).is_absolute():
+                if isinstance(cwd, str) and Path(cwd).is_absolute() and b'\0' not in os.fsencode(cwd):
                     return meta
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None
 
@@ -130,12 +139,14 @@ def pane_open_files(owner):
 
 def unique_project_rollout(directory, project, owner=None):
     """Open-file proof wins; a directory-only ambiguity must never use mtime."""
-    directory, project = Path(directory).resolve(), os.path.realpath(project)
+    directory, project = resolved_path(directory), os.path.realpath(project)
+    if directory is None:
+        return ''
 
     def owned(path):
         path = Path(path)
         try:
-            if path.suffix != '.jsonl' or path.parent.resolve() != directory:
+            if path.suffix != '.jsonl' or resolved_path(path.parent) != directory:
                 return False
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             with os.fdopen(fd, 'rb') as source:
@@ -157,7 +168,7 @@ def unique_project_rollout(directory, project, owner=None):
                     if isinstance(cwd, str) and os.path.realpath(cwd) != project:
                         return False
                 return True
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     opened = {str(Path(path)) for path in pane_open_files(owner) if owned(path)}
@@ -212,7 +223,9 @@ def managed_file_rollout(tool, directory, project, pane, owner, generation):
     if not record:
         return ''
     project = os.path.realpath(project)
-    directory = Path(directory).resolve()
+    directory = resolved_path(directory)
+    if directory is None:
+        return ''
     session_id = record['session_id']
 
     matches = set()
@@ -221,7 +234,7 @@ def managed_file_rollout(tool, directory, project, pane, owner, generation):
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             with os.fdopen(fd, 'rb') as source:
                 info = os.fstat(source.fileno())
-                if not stat.S_ISREG(info.st_mode) or path.parent.resolve() != directory:
+                if not stat.S_ISREG(info.st_mode) or resolved_path(path.parent) != directory:
                     continue
                 matched_id = False
                 matched_project = False
@@ -288,10 +301,8 @@ def select_codex_rollout(argv):
     args = parser.parse_args(argv)
     candidates = args.candidates.read_text().splitlines() if args.candidates else None
     if candidates is None and args.pane_pid is not None:
-        opened = pane_open_files(args.pane_pid)
-        candidates = [path for path in opened
-                      if (meta := codex_metadata(path, args.sessions)) is not None
-                      and os.path.realpath(meta['cwd']) == os.path.realpath(args.project)]
+        # An empty list is proof of nothing. Only None permits a directory scan.
+        candidates = pane_open_files(args.pane_pid)
     sys.stdout.write(main_codex_rollout(args.sessions, args.project, candidates, args.max_age))
 
 def write_atomic(path, text):

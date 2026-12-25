@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -18,18 +17,7 @@ class InteractionAudit(unittest.TestCase):
         self.state = self.world / '.codingkeeper'
         self.state.mkdir()
         (self.state / 'queue.md').write_text('## ready\n- [ ] first task\n- [ ] second task\n')
-        self.bin = self.world / 'bin'; self.bin.mkdir()
-        ps = self.bin / 'ps'
-        ps.write_text('''#!/bin/bash
-birth="${CK_FAKE_BIRTH:-Mon Jan 2 03:04:05 2006}"
-case "$*" in
-  *stat=*) printf '%s S\\n' "$birth" ;;
-  *) printf '%s\\n' "$birth" ;;
-esac
-''')
-        ps.chmod(0o755)
         self.env = {**os.environ, 'HOME': str(self.world / 'home'),
-                    'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
                     'CODEXC_ACTIVE_WINDOW': '', 'CODEXC_LOOP_NOTIFY': '0', 'CODEXC_NOTIFY': '0',
                     'CODEXC_REQUIRE_GATE': '0', 'CODEXC_HEADLESS_CMD': 'touch invoked',
                     'CODEXC_AUTO_RESUME': '0', 'CODEXC_BANNER': '0'}
@@ -75,10 +63,20 @@ esac
         self.assertEqual(self.cli('check').returncode, 0)
 
     def test_dead_or_reused_owner_does_not_block_automation(self):
-        self.begin()
-        self.env['CK_FAKE_BIRTH'] = 'new process birth'
+        token = self.begin()
+        # Native process identity on macOS/Linux does not invoke a fake ps.
+        # Simulate PID reuse by changing only the recorded birth, then restore
+        # the original record to test a real process exit independently.
+        path = self.state / 'interactive' / (token + '.json')
+        original = path.read_bytes()
+        self.assertEqual(self.cli('check').returncode, 125)
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(dict(json.loads(original), birth='other process birth')))
+        temporary.replace(path)
         self.assertEqual(self.cli('check').returncode, 0)
-        self.env.pop('CK_FAKE_BIRTH')
+        temporary.write_bytes(original)
+        temporary.replace(path)
+        self.assertEqual(self.cli('check').returncode, 125)
         self.owner.terminate(); self.owner.wait(timeout=5)
         self.assertEqual(self.cli('check').returncode, 0)
 
@@ -96,7 +94,7 @@ esac
 
     def test_ending_interaction_resumes_the_first_ready_task(self):
         token = self.begin()
-        result = self.shell(r'''
+        self.shell(r'''
 register_project() { :; }
 notify() { :; }
 sleep() { python3 "$CK_COMMON_DIR/ck-interaction.py" end TOKEN >/dev/null; }

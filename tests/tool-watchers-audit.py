@@ -113,9 +113,15 @@ watch_and_run_tool "$AUDIT_TOOL" "$$" '%1'
         self.append(tool, "usage limit: Too Many Requests", 3)
         time.sleep(.25)
         self.assertEqual(len(self.sent()), 2, "quota blocklist must beat transient match")
-        self.append(tool, "timed out", 4)
+        self.append(tool, 'Too Many Requests: {"error":{"code":"session_turn_limit_exceeded"}}', 4)
+        until = time.monotonic() + 4
+        while time.monotonic() < until and 'session turn limit' not in logfile.read_text() and len(self.sent()) == 2:
+            time.sleep(.05)
+        self.assertEqual(len(self.sent()), 2, "turn limits cannot be rescued with continue")
+        self.assertIn('session turn limit', logfile.read_text())
+        self.append(tool, "timed out", 5)
         self.wait_count(4)
-        self.append(tool, "server error", 5)
+        self.append(tool, "server error", 6)
         stdout, stderr = self.process.communicate(timeout=10)
         self.assertEqual(self.process.returncode, 0, stdout+stderr)
         self.assertEqual(stderr, "")

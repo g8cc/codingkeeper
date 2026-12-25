@@ -72,6 +72,78 @@ class LeafRuntimeAudit(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'baseline')
 
+    def test_noop_releases_the_leaf_even_for_same_direction_and_custom_text(self):
+        self.repo()
+        for rotation in ('1', '0'):
+            with self.subTest(rotation=rotation):
+                result = self.shell(r'''
+set -e
+burn_prompt_prepare; leaf_begin ""
+first="$CODEXC_LEAF_EVIDENCE_DIR"
+burn_prompt_prepare; leaf_begin ""
+[ "$first" = "$CODEXC_LEAF_EVIDENCE_DIR" ]
+burn_prompt_complete
+echo external >> product.txt
+burn_prompt_prepare; leaf_begin ""
+[ "$first" != "$CODEXC_LEAF_EVIDENCE_DIR" ] || exit 71
+[ "$(leaf_changed)" = 0 ] || exit 72
+burn_prompt_complete
+''', CODEXC_LOOP_IDLE='1', CODEXC_PROMPT_IDS='product-flow', CODEXC_PROMPT_ROTATION=rotation)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((self.state / 'active-leaf.json').exists())
+                self.assertFalse((self.state / 'journal').exists())
+
+    def test_changed_fuel_cannot_overwrite_unaccepted_work(self):
+        self.repo()
+        result = self.shell(r'''
+set -e
+burn_prompt_prepare; leaf_begin ""
+printf 'partial work' > product.txt
+export CODEXC_PROMPT_IDS=error-recovery
+burn_prompt_prepare && leaf_begin "" && exit 72
+exit 0
+''', CODEXC_LOOP_IDLE='1', CODEXC_PROMPT_IDS='product-flow', CODEXC_PROMPT_ROTATION='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        active = json.loads((self.state / 'active-leaf.json').read_text())
+        self.assertIn('product-flow', (self.state / 'evidence' / active['id'] / 'goal.txt').read_text())
+        self.assertEqual(json.loads((self.state / 'burn-cursor.json').read_text())['pending']['id'], 'product-flow')
+
+    def test_new_ready_task_cannot_replace_an_unaccepted_idle_change(self):
+        self.repo()
+        result = self.shell(r'''
+set -e
+burn_prompt_prepare; leaf_begin ""
+cp .codingkeeper/active-leaf.json .codingkeeper/original
+printf partial > product.txt
+printf '## ready\n- [ ] next\n' > .codingkeeper/queue.md
+if leaf_begin bmV4dA==; then exit 71; fi
+cmp .codingkeeper/original .codingkeeper/active-leaf.json
+''', CODEXC_LOOP_IDLE='1', CODEXC_PROMPT_IDS='product-flow')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_accepted_fuel_is_settled_even_if_runner_exits_immediately_after_accept(self):
+        self.repo()
+        result = self.shell(r'''
+set -e
+burn_prompt_prepare; leaf_begin ""
+echo change > product.txt
+leaf_candidate; leaf_accept "" tested
+leaf_recover; leaf_recover
+''', CODEXC_LOOP_IDLE='1', CODEXC_PROMPT_IDS='product-flow,error-recovery', CODEXC_PROMPT_ROTATION='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cursor = json.loads((self.state / 'burn-cursor.json').read_text())
+        self.assertNotIn('pending', cursor)
+        self.assertEqual(cursor['next'], 1)
+        self.assertEqual(len((self.state / 'journal').read_text().splitlines()), 1)
+        # Replay the crash window after the cursor and receipt were written,
+        # but before removal of the durable acceptance transaction.
+        receipt = next(self.state.glob('evidence/*/accepted.json'))
+        (self.state / 'acceptance.pending.json').write_bytes(receipt.read_bytes())
+        self.helper('recover')
+        self.assertFalse((self.state / 'acceptance.pending.json').exists())
+        self.assertEqual(json.loads((self.state / 'burn-cursor.json').read_text()), cursor)
+        self.assertEqual(len((self.state / 'journal').read_text().splitlines()), 1)
+
     def test_oversize_source_is_hashed_without_blob_and_does_not_block_acceptance(self):
         # 2026-11-12 实证: vendored 大数据文件 (tessdata 类 19.2 MiB) 触发
         # 16 MiB/file 预算 raise → 该炉永远 "leaf baseline failed" 停炉。

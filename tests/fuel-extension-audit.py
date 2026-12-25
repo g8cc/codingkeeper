@@ -90,13 +90,47 @@ class FuelExtensionAudit(unittest.TestCase):
         self.assertEqual(len(core.splitlines()), 45)
         self.assertNotIn('rag-citations', core)
         all_fuel = self.cli('prompts', 'list', '--all').stdout
-        self.assertEqual(len(all_fuel.splitlines()), 130)
+        self.assertEqual(len(all_fuel.splitlines()), 140)
         info = json.loads(self.cli('prompts', 'packs', '--json').stdout)
-        self.assertEqual((info['core_count'], info['domain_count'], len(info['packs'])), (45, 85, 17))
+        self.assertEqual((info['core_count'], info['domain_count'], len(info['packs'])), (45, 95, 19))
         self.assertFalse(any(item['enabled'] for item in info['packs']))
         self.assertIn('适用条件', self.cli('prompts', 'show', 'rag-citations').stdout)
         self.assertFalse((self.state / 'fuel-packs.json').exists())
         self.assertFalse((self.state / 'burn-cursor.json').exists())
+
+    def test_delivery_and_journey_packs_are_opt_in_and_rotate_by_user_outcome(self):
+        packs = {
+            'agent-delivery': ['delivery-prompt-contract', 'delivery-plan-dependencies',
+                               'delivery-session-handoff', 'delivery-review-rework', 'delivery-evidence-drift'],
+            'product-journeys': ['journey-entry-parity', 'journey-return-after-change',
+                                 'journey-partial-success', 'journey-result-reuse', 'journey-waiting-cost'],
+        }
+        halt = self.state / 'loop.halt'
+        halt.write_text('operator pause')
+        initial = self.cli('prompts', 'list').stdout
+        for name, ids in packs.items():
+            self.assertNotIn('domain:' + name, initial)
+            for ident in ids:
+                self.assertNotIn(ident, initial)
+        self.cli('prompts', 'enable', *packs)
+        additions = self.cli('prompts', 'list').stdout.removeprefix(initial).splitlines()
+        selected = [ident for ids in packs.values() for ident in ids]
+        self.assertEqual([line.split('\t')[0] for line in additions], selected)
+        self.env['CODEXC_PROMPT_IDS'] = ','.join(selected)
+        for name, ids in packs.items():
+            for ident in ids:
+                result = json.loads(self.cli('prompts', 'next', '--reserve').stdout)
+                self.assertEqual((result['id'], result['count']), (ident, len(selected)))
+                self.assertIn('领域: ' + name + ' / ', result['prompt'])
+                self.assertIn('适用条件', result['prompt'])
+                self.assertIn('TASK_RESULT: DONE (idle)', result['prompt'])
+                self.assertIn('证据:', result['prompt'])
+                self.cli('prompts', 'complete', result['token'])
+        self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['id'], selected[0])
+        del self.env['CODEXC_PROMPT_IDS']
+        self.cli('prompts', 'disable', *packs)
+        self.assertEqual(self.cli('prompts', 'list').stdout, initial)
+        self.assertEqual(halt.read_text(), 'operator pause')
 
     def test_enable_disable_persists_composed_domains_and_preserves_halt_and_queue(self):
         halt = self.state / 'loop.halt'; halt.write_text('operator pause')
@@ -200,7 +234,7 @@ class FuelExtensionAudit(unittest.TestCase):
             (directory / ('custom-%03d.md' % i)).write_text('existing project direction')
         names = [item['id'] for item in json.loads(self.cli('prompts', 'packs', '--json').stdout)['packs']]
         self.cli('prompts', 'enable', *names)
-        self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['count'], 258)
+        self.assertEqual(json.loads(self.cli('prompts', 'next').stdout)['count'], 268)
         # Both runners consume this real TSV/base64 adapter, not the JSON CLI.
         body = r'''
 set -eu
@@ -215,7 +249,7 @@ printf '%s\t%s\n' "$BURN_PROMPT_ID" "$BURN_NOOP_LIMIT"
         result = subprocess.run(['/bin/bash', '-c', body, 'fuel-adapter', str(ROOT)],
                                 cwd=self.world, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'reliability\t516')
+        self.assertEqual(result.stdout.strip(), 'reliability\t536')
         self.env['CODEXC_PROMPT_IDS'] = 'security'
         (self.world / 'new.md').write_text('extra direction')
         result = self.cli('prompts', 'add', 'overflow', '--file', 'new.md', success=False)

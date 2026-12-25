@@ -6,10 +6,8 @@ import json
 import os
 from pathlib import Path
 import shlex
-import signal
 import subprocess
 import tempfile
-import time
 import unittest
 from zoneinfo import ZoneInfo
 

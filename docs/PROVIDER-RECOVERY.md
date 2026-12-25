@@ -2,7 +2,23 @@
 
 上游额度耗尽、认证失效或连接失败时，Keeper 可以等待工具的有效 provider 配置变更，然后在原项目续接确切原会话。用户更新自己工具的配置即可；Keeper 不代选供应商，不复制会话创建新上下文，也不修改 provider 配置。
 
-## 恢复过程
+## 会话轮次耗尽
+
+当 worker 收到 `session_turn_limit_exceeded`，继续向同一个会话发消息通常还会触顶。Keeper 从新失败事件的错误字段识别该代码，同时兼容嵌套 JSON 和明确的中英文限轮提示。轮数由供应商决定。普通 429、额度、上下文长度错误、正常回答中引用的示例都不会单独触发换会话。
+
+受管 Codex TUI 会先在原线程尝试 `/compact`。Keeper 等待当前 rollout 出现新的 clean completion，并确认 composer 回到空闲后，才在原线程重投同一工单；只发出命令不算成功。若 compact 再次触顶、报错、超时、状态不明，或重投后仍触顶，Keeper 不会在本次运行中为同一工单再次压缩。只有线程归属和空闲 composer 仍可核对，才尝试一次 `/new` 续接；否则保留工单并暂停。`/new` 会新建线程，工作区、基线、既有证据、当前任务和修复反馈保留；旧对话不会整段复制，未写入文件或交接内容的决定可能需要人工补充。其他工具的 TUI 仍只识别限轮并停止自动 continue；ZCode/dsh headless 继续使用各自的新会话策略。
+
+| 入口 | 自动处理 | 无法确认时 |
+|---|---|---|
+| 受管 Codex TUI | 核对项目、pane、owner、运行代次和当前线程；先 `/compact`，确认当前 rollout 新增 clean completion 且 composer 空闲后重投原线程。compact 失败/限轮/超时或重投仍触顶时，有条件地执行 `/new`，等待同一 relay 确认新 `thread/start`，只向新线程投喂 | 草稿、界面无法识别、手动指定 rollout、状态无法确认、仅收到 resume、线程已被使用或确认超时都会暂停 |
+| 内置 ZCode 和 dsh headless worker | 在锁内核对默认项目会话指针，将旧指针保存在本工单的证据目录。下一次调用创建新会话，成功后还需确认 ID 已改变 | 首次调用就触顶、ID 缺失或冲突、自定义指针路径、创建失败或 ID 未变都会暂停 |
+| Claude、Pi、OpenCode TUI | 识别明确限轮事件，停止自动 `continue`，受管任务保留现场 | 人工新建对话后续接。Keeper 不代发其他工具的命令 |
+
+手动聊天不自动换线程。自定义 headless 命令没有内置会话切换协议。重启不会补回当前工单已用的换会话次数。窗口、人工暂停、用量准入、gate 和独立审查继续生效。切换本身不勾选队列，不写验收回执。
+
+遇到 `session turn limit` 暂停时，用 `ck status` 和 `ck morning --project .` 查看原因。核对 `git status`、`.codingkeeper/active-leaf.json`、对应证据和未完成的任务，确认新对话属于本项目且没有未发送输入，准备好后再 `ck resume`。已退出的 headless runner 还需重新启动。保留旧会话的数据库、侧栏和证据，不要手动删除换会话记录来重复尝试。
+
+## 配置切换恢复过程
 
 1. 工具报告新的 provider 错误，watcher 或 headless adapter 保存可验证的会话身份。
 2. Keeper 比较有效连接配置指纹，等待 provider、端点、凭证或模型选择发生变化。信任目录、通知和重试参数等无关变更不会触发切换。
@@ -36,7 +52,9 @@ Pi 的 `$NAME` / `${NAME}` 引用、插值和 `$$` / `$!` 转义遵循原生解�
 
 | 环境变量 | 默认 | 含义 |
 |---|---|---|
-| `CODEXC_PROVIDER_RECOVERY` | `1` | `0` 禁用配置切换恢复，保留原错误处理 |
+| `CODEXC_PROVIDER_RECOVERY` | `1` | `0` 同时关闭配置切换和自动更换会话 |
+| `CODEXC_SESSION_ROLLOVER` | `1` | `0` 仅关闭轮次耗尽时的自动换会话，限轮时保留任务并暂停 |
+| `CODEXC_NATIVE_READY_TIMEOUT` | `30` | Codex 等待受管线程绑定的秒数，`0` 时不尝试自动换线程 |
 | `CODEXC_PROVIDER_MAX_RESTARTS` | `2` | 连续失败期间允许尝试的新配置数量，最多 10 |
 | `CODEXC_PROVIDER_POLL` | `2` | 检查配置的间隔秒数 |
 

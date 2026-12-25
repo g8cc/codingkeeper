@@ -3,6 +3,7 @@
 import base64
 import datetime
 import difflib
+import errno
 import fcntl
 import hashlib
 import json
@@ -14,9 +15,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 STATE = Path('.codingkeeper')
+FUEL_CATALOG_LIMIT = 512
+TRANSPORT_HALT = 'transport lost; work preserved'
 
 
 def digest(data):
@@ -61,6 +65,22 @@ def read_json(path):
     if len(data) > 32 * 1024 * 1024:
         raise ValueError('leaf metadata exceeds 32 MiB')
     return json.loads(data)
+
+
+def halt_guidance(reason):
+    """Explain the next safe action without changing operator state."""
+    return {
+        'review requires interactive client': '服务商拒绝非交互审查 (403)，请配置支持的审查入口后复验',
+        'automatic runner park': '自动挂起，请核对最近的任务日志、回执和验收结果后再恢复',
+        'worker recheck mismatch': '原回合、工单或候选已变化，请核对证据后重新验收',
+        'review process interrupted': '审查进程连续中断，已保留候选，请检查系统负载与审查日志',
+        'review changed candidate': '先核对审查期间的改动与候选差异，再决定是否恢复',
+        'session turn limit': '会话轮次已满，先核对未完成工单和当前会话，再用新会话续接',
+        'idle change missing evidence; work preserved': '已保留改动，请核对工作区和本轮证据',
+        TRANSPORT_HALT: '本地连接中断，已暂停。核对原会话、草稿和回执后再恢复',
+        'operator pause': '人工暂停，确认可继续后再恢复',
+        'paused by operator': '人工暂停，确认可继续后再恢复',
+    }.get(reason, reason)
 
 
 def queue_items(data):
@@ -163,6 +183,29 @@ def git(*args, optional=False):
     return run.stdout if not run.returncode else None
 
 
+def save_evidence_blob(blobs, sha, data):
+    target = blobs / sha
+    if os.path.lexists(target):
+        if not stat.S_ISREG(target.lstat().st_mode) or target.stat().st_size != len(data):
+            raise ValueError('invalid existing evidence blob')
+        return
+    shared = STATE / 'evidence' / '.blobs' / sha
+    if not os.path.lexists(shared):
+        atomic(shared, data)
+    elif not stat.S_ISREG(shared.lstat().st_mode) or shared.stat().st_size != len(data):
+        raise ValueError('invalid shared evidence blob')
+    try:
+        os.link(shared, target, follow_symlinks=False)
+    except OSError as error:
+        # Deduplication is optional. Use the bytes hashed from the source, not a
+        # second read of a mutable file. Preserve IO/collision errors and halts.
+        if error.errno not in {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            raise
+        if os.path.lexists(target):
+            raise
+        atomic(target, data)
+
+
 def snapshot(directory, save=False):
     # Non-Git legacy runners have no source inventory. This limitation is explicit
     # in their evidence; strict leaf entrypoints require a Git working tree.
@@ -182,8 +225,11 @@ def snapshot(directory, save=False):
     files = {}
     blobs = directory / 'blobs'
     if save:
+        shared = STATE / 'evidence' / '.blobs'
+        if any(p.is_symlink() for p in (STATE, shared.parent, shared, directory, blobs)):
+            raise ValueError('evidence storage must not be a symlink')
         blobs.mkdir(exist_ok=True)
-        (STATE / 'evidence' / '.blobs').mkdir(exist_ok=True)
+        shared.mkdir(exist_ok=True)
     for raw in sorted(set(names)):
         if not raw:
             continue
@@ -246,11 +292,8 @@ def snapshot(directory, save=False):
             continue
         sha = digest(data)
         files[name] = {'kind': kind, 'mode': stat.S_IMODE(info.st_mode), 'sha256': sha, 'size': len(data)}
-        if save and not (blobs / sha).exists():
-            shared = STATE / 'evidence' / '.blobs' / sha
-            if not shared.exists():
-                atomic(shared, data)
-            os.link(shared, blobs / sha)
+        if save:
+            save_evidence_blob(blobs, sha, data)
     if head != git('rev-parse', '--verify', 'HEAD', optional=True) or index != git('ls-files', '--stage', '-z'):
         raise ValueError('Git HEAD/index changed during snapshot')
     return {'git': True, 'head': os.fsdecode(head).strip() if head else None, 'index_sha256': digest(index), 'files': files}
@@ -274,14 +317,119 @@ def fingerprint(value):
     return digest(encode(source_identity(value)))
 
 
-def begin(task_b64):
+def read_fuel_cursor():
+    path = STATE / 'burn-cursor.json'
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.lstat().st_size > 60 * 1024:
+        raise ValueError('burn cursor exceeds 60 KiB')
+    value = read_json(path)
+    position = value.get('next') if isinstance(value, dict) else None
+    if type(position) is not int or not 0 <= position <= 2**63:
+        raise ValueError('invalid burn cursor; inspect burn-cursor.json')
+    for key in ('catalog', 'checked_catalog'):
+        if key in value and (not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key])):
+            raise ValueError('invalid burn cursor catalog signature')
+    pending = value.get('pending')
+    if pending is not None:
+        if (not isinstance(pending, dict) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', str(pending.get('id', '')))
+                or not isinstance(pending.get('token'), str) or not re.fullmatch(r'[0-9a-f]{32}', pending['token'])
+                or type(pending.get('next')) is not int or not 0 <= pending['next'] <= FUEL_CATALOG_LIMIT):
+            raise ValueError('invalid pending fuel; inspect burn-cursor.json')
+    completed = value.get('completed')
+    if completed is not None and (not isinstance(completed, str) or not re.fullmatch(r'[0-9a-f]{32}', completed)):
+        raise ValueError('invalid completed fuel token')
+    return value
+
+
+def active_fuel():
     active = STATE / 'active-leaf.json'
+    if not os.path.lexists(active):
+        return None
+    info = read_json(active)
+    if not isinstance(info, dict) or not re.fullmatch('[a-f0-9]{32}', str(info.get('id', ''))):
+        raise ValueError('invalid active leaf')
+    if info.get('task_b64') != '':
+        return None
+    directory = STATE / 'evidence' / info['id']
+    if (directory.is_symlink() or directory.parent.is_symlink() or read_json(directory / 'leaf.json') != info
+            or info.get('project') != str(Path.cwd().resolve())):
+        raise ValueError('cannot verify active fuel identity')
+    return info
+
+
+def check_fuel_change():
+    active = active_fuel()
+    if active:
+        directory = STATE / 'evidence' / active['id']
+        if ((directory / 'candidate.json').exists() or (directory / 'session-rollover.json').exists()
+                or source_files(snapshot(directory)) != source_files(manifest(directory, 'baseline'))):
+            raise ValueError('fuel changed with unaccepted work; inspect active-leaf.json and evidence before resuming')
+
+
+def settle_fuel(fuel, *, verify_only=False, allow_completed=True):
+    """Validate a reservation and, under acceptance.lock, advance it exactly once."""
+    token = fuel['token']
+    if not token:  # non-rotating text has no catalog cursor
+        return
+    cursor = read_fuel_cursor() or {}
+    if allow_completed and cursor.get('completed') == token:
+        return
+    pending = cursor.get('pending')
+    if not pending or pending['token'] != token or pending['id'] != fuel.get('id', pending['id']):
+        raise ValueError('fuel completion does not match the pending direction')
+    if not verify_only:
+        cursor.update(next=pending['next'], completed=token)
+        del cursor['pending']
+        atomic(STATE / 'burn-cursor.json', encode(cursor))
+
+
+def finish_noop(directory):
+    info = active_fuel()
+    if (not info or not info.get('fuel') or directory != (STATE / 'evidence' / info['id']).resolve()
+            or (STATE / 'acceptance.pending.json').exists() or (directory / 'accepted.json').exists()):
+        raise ValueError('cannot settle another fuel turn')
+    marker = directory / 'noop.json'
+    summary = {'id': info['id'], 'fuel': info['fuel']}
+    if marker.exists():
+        if read_json(marker) != summary:
+            raise ValueError('inconsistent no-change record')
+    else:
+        if (STATE / 'loop.halt').exists():
+            raise ValueError('manual halt prevents fuel settlement')
+        settle_fuel(info['fuel'], verify_only=True, allow_completed=False)
+        if source_files(snapshot(directory)) != source_files(manifest(directory, 'baseline')):
+            raise ValueError('source changed before idle settlement')
+        atomic(marker, encode(summary))
+    settle_fuel(info['fuel'])
+    (STATE / 'active-leaf.json').unlink()
+    sync_dir(STATE)
+    prune_after_close()
+
+
+def begin(task_b64, direction='', token='', goal=''):
+    active = STATE / 'active-leaf.json'
+    fuel = None
+    if not task_b64 and direction:
+        if not goal or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', direction) or (not token and direction != 'custom'):
+            raise ValueError('invalid idle goal')
+        fuel = {'id': direction, 'token': token, 'goal_sha256': digest(goal.encode())}
+        settle_fuel(fuel, verify_only=True, allow_completed=False)
     if active.exists():
         old = read_json(active)
         directory = STATE / 'evidence' / old['id']
         if old['task_b64'] == task_b64 and (directory / 'baseline.json').is_file():
-            print(directory.resolve())
-            return
+            if task_b64:
+                print(directory.resolve())
+                return
+            if fuel and active_fuel().get('fuel') == fuel:
+                if (directory / 'goal.txt').read_bytes() != goal.encode() or (directory / 'noop.json').exists():
+                    raise ValueError('inconsistent idle goal or unclosed turn')
+                print(directory.resolve())
+                return
+        # Ready work has priority only once the previous idle work is safe to leave.
+        if old.get('task_b64') == '':
+            check_fuel_change()
     ident = uuid.uuid4().hex
     directory = STATE / 'evidence' / ident
     directory.mkdir(parents=True, mode=0o700)
@@ -290,6 +438,9 @@ def begin(task_b64):
         raise ValueError('strict leaf acceptance requires a Git repository for source evidence')
     atomic(directory / 'baseline.json', encode(baseline))
     info = {'id': ident, 'task_b64': task_b64, 'project': str(Path.cwd().resolve())}
+    if fuel:
+        info['fuel'] = fuel
+        atomic(directory / 'goal.txt', goal.encode())
     atomic(directory / 'leaf.json', encode(info))
     atomic(active, encode(info))
     print(directory.resolve())
@@ -363,23 +514,28 @@ def prune_evidence_locked():
         raise ValueError('retention evidence directory must not be a symlink')
     if not evidence.exists():
         return
-    accepted = []
+    accepted, noops = [], []
     for directory in evidence.iterdir():
         if (not re.fullmatch(r'[0-9a-f]{32}', directory.name)
                 or directory.is_symlink() or not directory.is_dir()):
             continue
         receipt = directory / 'accepted.json'
+        history = accepted
+        if not os.path.lexists(receipt):
+            receipt = directory / 'noop.json'
+            history = noops
         if not receipt.exists() or receipt.is_symlink() or not receipt.is_file():
             continue  # unaccepted work remains available for recovery/review
         info = read_json(receipt)
         if not isinstance(info, dict) or info.get('id') != directory.name:
             raise ValueError('retention cannot verify receipt: ' + str(receipt))
-        accepted.append((receipt.stat().st_mtime_ns, directory.name, directory))
+        history.append((receipt.stat().st_mtime_ns, directory.name, directory))
     # Validate all metadata before deleting anything. Protected old transactions
     # are additional to the most recent keep receipts.
-    accepted.sort(reverse=True)
-    protected.update(item[1] for item in accepted[:keep])
-    for _, ident, directory in accepted:
+    for history in (accepted, noops):
+        history.sort(reverse=True)
+        protected.update(item[1] for item in history[:keep])
+    for _, ident, directory in accepted + noops:
         if ident not in protected:
             shutil.rmtree(directory)
     shared = evidence / '.blobs'
@@ -467,6 +623,10 @@ def validate_pending(tx):
         task = base64.b64decode(task_b64, validate=True).decode('utf-8') if task_b64 else ''
     except (ValueError, TypeError, base64.binascii.Error, UnicodeError) as error:
         raise ValueError('pending acceptance task binding is not valid UTF-8 base64') from error
+    if info.get('fuel') != tx.get('fuel') or (task_b64 and 'fuel' in tx):
+        raise ValueError('pending acceptance fuel binding changed')
+    if 'fuel' in tx:
+        settle_fuel(tx['fuel'], verify_only=True)
     leaf_task = info.get('task_b64')
     if leaf_task != task_b64:
         raise ValueError('pending acceptance task does not match its leaf metadata')
@@ -484,6 +644,11 @@ def validate_pending(tx):
 def recover_locked():
     pending = STATE / 'acceptance.pending.json'
     if not pending.exists():
+        info = active_fuel()
+        if info:
+            directory = (STATE / 'evidence' / info['id']).resolve()
+            if (directory / 'noop.json').exists():
+                finish_noop(directory)
         return
     tx = read_json(pending)
     before, after = validate_pending(tx)
@@ -517,6 +682,8 @@ def recover_locked():
             finally:
                 os.close(fd)
         atomic(Path(tx['directory']) / 'accepted.json', encode(tx))
+        if 'fuel' in tx:
+            settle_fuel(tx['fuel'])
     except (OSError, ValueError):
         # A confirmed journal receipt is replayable. Do not undo it and produce
         # an accepted receipt with an unchecked queue. Otherwise restore ready.
@@ -527,11 +694,15 @@ def recover_locked():
         if not recorded and read_queue(queue) == after:
             atomic(queue, before, tx['mode'])
         raise
-    pending.unlink()
     active = STATE / 'active-leaf.json'
     if active.exists() and read_json(active).get('id') == tx['id']:
         active.unlink()
+    pending.unlink()
     sync_dir(STATE)
+    prune_after_close()
+
+
+def prune_after_close():
     try:
         prune_evidence_locked()
     except (OSError, ValueError) as error:
@@ -546,6 +717,35 @@ def locked(action):
     with os.fdopen(fd, 'a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         action()
+
+
+def transport_park():
+    """Latch once under the acceptance lock. A prior pause always wins."""
+    if STATE.is_symlink():
+        raise ValueError('state directory cannot be a symlink')
+
+    def park():
+        if not create_halt_if_missing(TRANSPORT_HALT.encode()):
+            return
+        path = STATE / 'status.json'
+        try:
+            prior = read_json(path)
+        except (OSError, ValueError, RecursionError):
+            prior = None
+        status = prior if isinstance(prior, dict) else {}
+        status.update(project=str(Path.cwd()), tool='codex', active=False, parked=True,
+                      phase='waiting_transport', next_run_at=0, ts=int(time.time()))
+        status.setdefault('task', halt_guidance(TRANSPORT_HALT))
+        atomic(path, encode(status))
+
+    locked(park)
+
+
+def transport_parked():
+    try:
+        return read_halt() == TRANSPORT_HALT.encode()
+    except (OSError, ValueError):
+        return False
 
 
 def halt_signature():
@@ -612,6 +812,11 @@ def accept(directory, task_b64, detail):
         recover_locked()
         if (STATE / 'loop.halt').exists():
             raise ValueError('manual halt prevents new acceptance')
+        if 'fuel' in info:
+            if active_fuel() != info or task_b64:
+                raise ValueError('active fuel changed before acceptance')
+            tx['fuel'] = info['fuel']
+            settle_fuel(tx['fuel'], verify_only=True, allow_completed=False)
         # No unresolved old transaction may be overwritten.
         if read_queue(queue) != before:
             raise ValueError('queue changed during acceptance; retry from current queue')
@@ -620,6 +825,56 @@ def accept(directory, task_b64, detail):
         atomic(STATE / 'acceptance.pending.json', encode(tx))
         recover_locked()
     locked(commit)
+
+
+def reserve_rollover(directory, tool, expected):
+    """Bound automatic conversation changes to one attempt per active work item."""
+    info = read_json(STATE / 'active-leaf.json')
+    ident = info['id']
+    if (not re.fullmatch('[a-f0-9]{32}', ident) or info.get('project') != str(Path.cwd().resolve())
+            or directory.is_symlink() or (STATE / 'evidence').is_symlink()
+            or directory.resolve() != (STATE / 'evidence').resolve() / ident
+            or read_json(directory / 'leaf.json') != info or (STATE / 'loop.halt').exists()
+            or (STATE / 'acceptance.pending.json').exists() or (directory / 'accepted.json').exists()):
+        raise ValueError('cannot bind session handoff to current work')
+    marker = directory / 'session-rollover.json'
+    if os.path.lexists(marker):
+        raise ValueError('session handoff already attempted for this work item')
+    if info.get('task_b64'):
+        first = next(iter(queue_entries(read_queue(STATE / 'queue.md'))), None)
+        if not first or base64.b64encode(first[1].encode()).decode() != info['task_b64']:
+            raise ValueError('queued task changed before session handoff')
+    elif info.get('fuel'):
+        settle_fuel(info['fuel'], verify_only=True, allow_completed=False)
+    if tool == 'codex':
+        atomic(marker, encode({'tool': tool}))
+        return
+    if tool not in ('zcode', 'dsh') or not re.fullmatch('[a-f0-9]{64}', expected):
+        raise ValueError('unsupported session handoff')
+    path = STATE / (tool + '-session-id')
+    configured = os.environ.get(tool.upper() + '_SESSION_FILE', str(path))
+    if os.path.abspath(configured) != str(path.absolute()) or STATE.is_symlink():
+        raise ValueError('custom session path requires manual handoff')
+    retry = Path(str(path) + '.retry')
+    if tool == 'zcode' and os.path.lexists(retry):
+        if os.path.lexists(path):
+            raise ValueError('ambiguous ZCode retry identity')
+        path = retry
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('session identity must be a regular file')
+        raw = stream.read(8195)
+    if len(raw) > 8194 or digest(raw.rstrip(b'\r\n')) != expected:
+        raise ValueError('session changed before handoff')
+    # Keep the original pointer in the private leaf. The app's own history,
+    # databases and sidebar are untouched. A crash cannot consume a second try.
+    archive = directory / 'previous-session-id'
+    if os.path.lexists(archive):
+        raise ValueError('session archive already exists')
+    atomic(marker, encode({'tool': tool, 'previous': expected}))
+    os.replace(path, archive)
+    sync_dir(directory)
+    sync_dir(STATE)
 
 
 def main():
@@ -638,6 +893,8 @@ def main():
         except ValueError:
             print('not-found'); return
         atomic(path, after, stat.S_IMODE(path.stat().st_mode)); print('marked')
+    elif command == 'halt-transport':
+        transport_park()
     elif command == 'halt':
         reason = sys.argv[2]
         locked(lambda: create_halt_if_missing(reason.encode('utf-8')))
@@ -716,14 +973,19 @@ def main():
             sys.exit(1)
         print('spawned')
     elif command == 'begin':
-        locked(lambda: begin(sys.argv[2]))
+        goal = sys.stdin.read() if len(sys.argv) == 5 else ''
+        locked(lambda: begin(*sys.argv[2:], goal=goal))
     elif command == 'recover':
         locked(recover_locked)
     elif command == 'prune':
         locked(prune_evidence_locked)
     else:
         directory = Path(sys.argv[2])
-        if command == 'candidate':
+        if command == 'noop':
+            locked(lambda: finish_noop(directory))
+        elif command == 'rollover':
+            locked(lambda: reserve_rollover(directory, sys.argv[3], sys.argv[4]))
+        elif command == 'candidate':
             locked(lambda: candidate(directory))
         elif command == 'verify':
             if source_identity(snapshot(directory)) != source_identity(manifest(directory, 'candidate')):

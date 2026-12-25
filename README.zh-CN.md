@@ -38,6 +38,8 @@ ck codex                # 选择 Codex 适配器；ck --help 查看其他工具
 
 上游额度、认证或连接失败后，更新有效 provider 配置即可由 Keeper 在原终端续接原会话。四种 TUI 和 ZCode/dsh headless 适配器共用有界恢复，保护未发送草稿与任务连续性。配置与兼容边界见 [provider 自动恢复](docs/PROVIDER-RECOVERY.md)。
 
+遇到 `session_turn_limit_exceeded` 时，受管 Codex 和内置 ZCode/dsh worker 默认可以为同一工单新开一次会话，保留任务与验收要求。再次触顶或归属不明时暂停。设置 `CODEXC_SESSION_ROLLOVER=0` 可关闭。
+
 ## 用法
 
 | 命令 | 作用 |
@@ -128,7 +130,7 @@ ck zcode run              # headless 持续燃烧：工作日夜间、周末全�
 ck codex loop             # Codex TUI 监督循环
 ```
 
-内置 45 类通用改进燃料，覆盖工程质量、首次使用、可访问性、恢复与数据自主权、核心产品流程、用户激活与重复使用、商业转化、成本和交付。所有通用、领域和项目自定义燃料都要求在适用时检查新手引导；`onboarding` 检查首次安装、配置到首个成功结果，`guided-onboarding` 检查安装配置完成后核心操作的分步引导。另有 17 个可组合的领域包、85 类领域燃料，覆盖 AI、检索、SaaS、交易、金融、内容、实时协作、数据、原生应用、开发工具、推荐发现、自动化、身份风控、搜索增长、媒体、学习和浏览器扩展。Agent 根据实际能力证据选择，Keeper 只校验、保存与轮换，见 [领域目录与项目示例](docs/FUEL-DOMAINS.md) 和 [本轮复审](docs/AUDIT-FUEL-EXTENSION-2026-11-12.md)。方向称为「改进燃料」，具体可验收的任务称为「改进工单」；完整目录和夜间策略见 [改进燃料与人机交接](docs/FUEL.md)。项目级追加保存在 `.codingkeeper/prompts/`，`burn-cursor.json` 保留轮换进度。`ready` 任务优先；入队保留多行合同，与验收共享锁，并发加料不会覆盖彼此。燃料耗尽后 runner 在线等待，不请求模型；新队列任务、源码变化或新增/修改项目 Prompt 会自动恢复；`CODEXC_FUEL_RECHECK` 默认 3600 秒后复查无产出的目录，0 关闭定时复查。用 `ck propose --file decision.md` 留下待决策工单，早上 `ck morning` 汇总跨项目成果与决策。使用 `ck pause [原因]` 和 `ck resume` 安全管理人工暂停；若 headless runner 已退出，复燃后还需重新启动。首次使用先 `ck init` 并核对 `.codingkeeper/gate.sh`。
+内置 45 类通用改进燃料，覆盖工程质量、首次使用、可访问性、恢复与数据自主权、核心产品流程、用户激活与重复使用、商业转化、成本和交付。所有通用、领域和项目自定义燃料都要求在适用时检查新手引导；`onboarding` 检查首次安装、配置到首个成功结果，`guided-onboarding` 检查安装配置完成后核心操作的分步引导。另有 19 个可组合的领域包、95 类领域燃料，覆盖 AI、检索、SaaS、交易、金融、内容、实时协作、数据、原生应用、开发工具、推荐发现、自动化、身份风控、搜索增长、媒体、学习、浏览器扩展、Agent 长任务交付和多步骤产品体验。Agent 根据实际能力证据选择，Keeper 只校验、保存与轮换，见 [领域目录与项目示例](docs/FUEL-DOMAINS.md) 和 [本轮复审](docs/AUDIT-FUEL-EXTENSION-2026-11-12.md)。方向称为「改进燃料」，具体可验收的任务称为「改进工单」；完整目录和夜间策略见 [改进燃料与人机交接](docs/FUEL.md)。项目级追加保存在 `.codingkeeper/prompts/`，`burn-cursor.json` 保留轮换进度。`ready` 任务优先；入队保留多行合同，与验收共享锁，并发加料不会覆盖彼此。燃料耗尽后 runner 在线等待，不请求模型；新队列任务、源码变化或新增/修改项目 Prompt 会自动恢复；`CODEXC_FUEL_RECHECK` 默认 3600 秒后复查无产出的目录，0 关闭定时复查。用 `ck propose --file decision.md` 留下待决策工单，早上 `ck morning` 汇总跨项目成果与决策。使用 `ck pause [原因]` 和 `ck resume` 安全管理人工暂停；若 headless runner 已退出，复燃后还需重新启动。首次使用先 `ck init` 并核对 `.codingkeeper/gate.sh`。
 
 ## 自动 Yes
 

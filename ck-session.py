@@ -32,22 +32,7 @@ def load_module(name, filename):
     return module
 
 
-def birth(pid):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-        raise ValueError('invalid process identity')
-    path = Path('/proc') / str(pid) / 'stat'
-    if path.exists():
-        parts = path.read_text().rsplit(')', 1)[1].split()
-        if parts[0] == 'Z':
-            raise ProcessLookupError(pid)
-        return parts[19]
-    result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'stat='],
-                            env=dict(os.environ, LC_ALL='C'), capture_output=True,
-                            text=True, timeout=3)
-    parts = result.stdout.split()
-    if result.returncode or len(parts) < 6 or parts[-1].startswith('Z'):
-        raise ProcessLookupError(pid)
-    return ' '.join(parts[:-1])
+birth = load_module('ck_session_process', 'ck-review-process.py').identity
 
 
 def alive(pid, started):
@@ -87,6 +72,66 @@ def atomic(path, data):
             os.unlink(temporary)
 
 
+def disconnected_screen(text):
+    """Only live footer/error rows count. Transcript mentions above the composer do not."""
+    rows = [line.strip() for line in text.rstrip().splitlines()[-3:] if line.strip()]
+    return any(re.match(r'^(?:(?:⌃|ctrl\+|\^)r\s+reconnect\b|'
+                        r'(?:■\s*)?automatic reconnect (?:failed|timed out)\b|'
+                        r'(?:[■›»]\s*)?this conversation is (?:read-only or )?unavailable\b)',
+                        line, re.I) for line in rows[-2:])
+
+
+def park_transport():
+    load_module('ck_transport_leaf', 'ck-leaf.py').transport_park()
+
+
+def recovery_screen(text, cursor):
+    """Require the live empty composer and a known footer, never scrollback."""
+    lines = text.rstrip().splitlines()
+    x, y, visible = cursor
+    if (visible != 1 or x != 2 or not 0 <= y < len(lines) - 2 or
+            lines[y].rstrip() not in ('› Ask Codex to do anything', '» Ask Codex to do anything') or
+            lines[y + 1].strip() or len(lines) - y > 6 or
+            any('to interrupt' in line or line.lstrip().startswith(('›', '»')) for line in lines[y + 2:])):
+        return ''
+    footer = lines[-1].strip()
+    if re.fullmatch(r'(?:⌃|ctrl\+|\^)r\s+reconnect\s+·\s+(?:⌃|ctrl\+|\^)c\s+quit', footer, re.I):
+        return 'reconnect'
+    if '? for shortcuts' in footer and not disconnected_screen(text):
+        return 'ready'
+    return ''
+
+
+def check_input(pane, owner, generation, text):
+    """0 permits input, 1 waits for managed recovery, 2 latches an unmanaged loss."""
+    path = Path('.codingkeeper') / ('session-' + pane.lstrip('%') + '.json')
+    if not os.path.lexists(path):
+        return 2 if disconnected_screen(text) else 0
+    data = read(path)
+    if not data or not owner or not re.fullmatch(r'%[0-9]+', pane):
+        return 1
+    binding = Binding('.', 'codex', pane, owner, generation or data.get('generation', ''))
+    record = binding.current()
+    if disconnected_screen(text) or record.get('state') != 'bound' or record.get('disconnect'):
+        return 1
+    return 0 if binding.source(for_feed=True) else 1
+
+
+def mark_loss(record):
+    # Never move the anchor or reset retry limits on a second EOF. A normal
+    # /new is only pending and must not be mistaken for a transport loss.
+    if not record.get('disconnect'):
+        record['disconnect'] = uuid.uuid4().hex
+    # Backfill an anchor for records written by the previous release. Transport
+    # loss stays a waiting state, not a permanent halt, so a later reconnect can
+    # still be acknowledged without asking the user to reburn the task.
+    anchor = record.get('recovery')
+    if (not isinstance(anchor, dict) or not anchor.get('source') or
+            not anchor.get('thread_id')):
+        record['recovery'] = dict(thread_id=record.get('thread_id'), source=record.get('source'),
+                                  since=time.time(), retries=0)
+
+
 class Binding:
     def __init__(self, project, tool, pane, owner, generation):
         if (tool != 'codex' or not re.fullmatch(r'%[0-9]+', pane) or
@@ -121,6 +166,21 @@ class Binding:
             return {}
         return record
 
+    def relay_current(self, attempt):
+        # A probe error cannot authorize a read/write (see current/source),
+        # but it isn't evidence that an established connection should die.
+        record = read(self.path)
+        if (not self.matches(record) or record.get('attempt') != attempt or
+                record.get('observer') != os.getpid()):
+            return False
+        try:
+            return all(birth(record[key]) == record[key + '_birth']
+                       for key in ('owner', 'supervisor', 'observer'))
+        except (ProcessLookupError, ValueError, KeyError):
+            return False
+        except (OSError, subprocess.SubprocessError):
+            return True
+
     def prepare(self):
         with self.locked():
             if not alive(self.base['owner'], self.base['owner_birth']):
@@ -136,13 +196,24 @@ class Binding:
                 raise ValueError('another live pane generation owns this binding slot')
             atomic(self.path, dict(self.base, state='pending', attempt=''))
 
-    def begin(self):
+    def begin(self, previous=None):
         with self.locked():
-            if not self.current():
+            record = self.current(previous)
+            if not record or (previous is not None and
+                              (record.get('supervisor') != os.getpid() or
+                               record.get('supervisor_birth') != birth(os.getpid()))):
                 raise ValueError('session generation is no longer current')
             attempt = uuid.uuid4().hex
-            atomic(self.path, dict(self.base, state='pending', attempt=attempt,
-                                   supervisor=os.getpid(), supervisor_birth=birth(os.getpid())))
+            pending = dict(self.base, state='pending', attempt=attempt,
+                           supervisor=os.getpid(), supervisor_birth=birth(os.getpid()))
+            # A dead observer may never publish invalid. Its replacement must
+            # block admission before it can publish a fresh thread binding.
+            if previous is not None or record.get('disconnect'):
+                mark_loss(record)
+                pending.update(disconnect=record['disconnect'], recovery=record.get('recovery', {}))
+            if record.get('recovered'):
+                pending['recovered'] = record['recovered']
+            atomic(self.path, pending)
             return attempt
 
     def claim(self, attempt):
@@ -167,6 +238,8 @@ class Binding:
             state = event.get('state')
             if state not in ('pending', 'bound', 'invalid'):
                 state = 'invalid'
+            if state == 'invalid' or event.get('reconnect') is True:
+                mark_loss(record)
             for key in ('source', 'thread_id', 'new_thread'):
                 record.pop(key, None)
             record['state'] = state
@@ -182,12 +255,63 @@ class Binding:
                     record.update(thread_id=sid, source=source, new_thread=event.get('new_thread') is True)
                 else:
                     record['state'] = 'invalid'
+            if record['state'] == 'invalid':
+                mark_loss(record)
+            atomic(self.path, record)
+            return True
+
+    def heal(self, seen, screen, retry):
+        """Only the owning supervisor can retry its PTY or reopen admission."""
+        if not seen.get('disconnect') or self.project != os.path.realpath('.'):
+            return False
+        with self.locked():
+            record = self.current(seen['attempt'])
+            if (record != seen or record.get('supervisor') != os.getpid() or
+                    record.get('supervisor_birth') != birth(os.getpid()) or
+                    not alive(record.get('observer'), record.get('observer_birth')) or
+                    os.path.lexists(self.directory / 'loop.halt')):
+                return False
+            anchor = record.get('recovery') or {}
+            if (not anchor.get('source') or not anchor.get('thread_id') or
+                    load_module('ck_recovery_interaction', 'ck-interaction.py').active()):
+                return False
+            if screen == 'ready' and record.get('state') == 'bound':
+                if (anchor['thread_id'] != record.get('thread_id') or
+                        anchor['source'] != self.source()):
+                    return False
+                record['recovered'] = record.pop('disconnect')
+                record.pop('recovery')
+                atomic(self.path, record)
+                return True
+            if screen == 'reconnect' and record['state'] in ('invalid', 'pending'):
+                count = anchor['retries']
+                now = time.time()
+                if 0 <= count < 3 and now - anchor.get('last', anchor['since']) >= (3, 10, 30)[count]:
+                    # Reserve before writing. Even a failed write must not loop.
+                    anchor.update(retries=count + 1, last=now)
+                    atomic(self.path, record)
+                    if not os.path.lexists(self.directory / 'loop.halt'):
+                        retry()
+            return False
+
+    def park_disconnect(self, attempt):
+        """Acknowledge only this live attempt, after its pause is durable."""
+        if os.path.realpath('.') != self.project:
+            raise ValueError('transport pause requires the bound project')
+        with self.locked():
+            record = self.current(attempt)
+            if not record.get('disconnect'):
+                return False
+            park_transport()
+            record.pop('disconnect')
+            record.pop('recovery', None)
             atomic(self.path, record)
             return True
 
     def source(self, *, for_feed=False):
         record = self.current()
         if (record.get('state') != 'bound' or
+                (for_feed and (record.get('disconnect') or os.path.lexists(self.directory / 'loop.halt'))) or
                 not alive(record.get('supervisor'), record.get('supervisor_birth')) or
                 not alive(record.get('observer'), record.get('observer_birth'))):
             return ''
@@ -213,6 +337,20 @@ class Binding:
                 meta.get('parentThreadId')):
             return ''
         return source
+
+    def rotation_source(self, previous, attempt):
+        """Only a new thread/start on this live relay can receive the handoff."""
+        with self.locked():
+            record = self.current(attempt or None)
+            source = self.source(for_feed=bool(attempt)) if record else ''
+            if not source or not previous:
+                return ''
+            if not attempt:
+                return record['attempt'] if source == previous else ''
+            if (source == previous or record.get('new_thread') is not True or
+                    previous.endswith('-' + record['thread_id'] + '.jsonl') or os.path.lexists(source)):
+                return ''
+            return source
 
     def close(self, attempt):
         with self.locked():
@@ -302,7 +440,46 @@ class CodexTransport:
         self.binding, self.attempt = binding, attempt
         self.command, self.environment = list(command), environment
         self.process = None
-        self.path = None
+        self.path = self.listener = self.directory = None
+        self.server = self.upstream = None
+        self.retries = []
+
+    def _backend(self):
+        executable = self.command[0]
+        _, remote, direct = relay_command(self.command, '/unused', self.binding.project)
+        options = dict(cwd=self.binding.project, env=self.environment, stdin=subprocess.DEVNULL)
+        if remote:
+            upstream = remote
+        else:
+            upstream = str(Path(self.directory.name) / 'backend')
+            self.server = subprocess.Popen([executable, 'app-server', '--listen', 'unix://' + upstream],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True, **options)
+            deadline = time.monotonic() + 10
+            while not Path(upstream).exists() and time.monotonic() < deadline:
+                if self.server.poll() is not None:
+                    break
+                time.sleep(.025)
+        if not isinstance(upstream, str) or not Path(upstream).is_absolute():
+            raise ValueError('native Unix endpoint unavailable')
+        # Pin the selected target once. Never remove or reconfigure an external server.
+        upstream = str(Path(upstream).resolve(strict=True))
+        if not stat.S_ISSOCK(os.stat(upstream, follow_symlinks=False).st_mode):
+            raise ValueError('native Unix endpoint unavailable')
+        return upstream
+
+    def _observe(self):
+        base = self.binding.base
+        fd = self.listener.fileno()
+        args = [sys.executable, str(ROOT / 'ck-session.py'), 'relay', base['tool'], base['pane'],
+                str(base['owner']), base['generation'], base['project'], self.attempt,
+                self.upstream, str(fd)]
+        self.process = subprocess.Popen(args, cwd=self.binding.project, env=self.environment,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=(fd,),
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+        if (not select.select([self.process.stdout], [], [], 5)[0] or
+                os.read(self.process.stdout.fileno(), 1) != b'1' or self.process.poll() is not None):
+            raise ValueError('native relay did not become ready')
 
     def start(self):
         try:
@@ -311,38 +488,41 @@ class CodexTransport:
                                          text=True, timeout=5)
             if help_result.returncode or '--remote' not in help_result.stdout:
                 raise ValueError('native CLI does not support an observable transport')
-            _command, remote, direct = relay_command(self.command, '/unused', self.binding.project)
-            mode = 'remote' if remote else 'direct' if direct else 'daemon'
-            base = self.binding.base
-            args = [sys.executable, str(ROOT / 'ck-session.py'), 'relay', base['tool'], base['pane'],
-                    str(base['owner']), base['generation'], base['project'], self.attempt,
-                    self.command[0], mode, remote or '']
-            self.process = subprocess.Popen(args, cwd=self.binding.project, env=self.environment,
-                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.DEVNULL, start_new_session=True)
-            deadline, raw = time.monotonic() + 25, bytearray()
-            while time.monotonic() < deadline and b'\n' not in raw:
-                if not select.select([self.process.stdout], [], [], min(.2, max(0, deadline-time.monotonic())))[0]:
-                    if self.process.poll() is not None:
-                        break
-                    continue
-                part = os.read(self.process.stdout.fileno(), 4097 - len(raw))
-                if not part:
-                    break
-                raw.extend(part)
-                if len(raw) > 4096:
-                    raise ValueError('oversized native relay readiness')
-            ready = json.loads(raw)
-            path = ready.get('path') if isinstance(ready, dict) else None
-            if (not isinstance(path, str) or not Path(path).is_absolute() or
-                    not stat.S_ISSOCK(os.stat(path, follow_symlinks=False).st_mode) or
-                    self.process.poll() is not None):
-                raise ValueError('native relay did not become ready')
-            self.path = path
-            return relay_command(self.command, path, self.binding.project)[0]
+            # Retain the listening descriptor across observer deaths. An early
+            # native reconnect queues here even before the supervisor polls.
+            self.directory = tempfile.TemporaryDirectory(prefix='ck-rpc-', dir='/tmp')
+            self.upstream = self._backend()
+            self.path = str(Path(self.directory.name) / 's')
+            self.listener = socket.socket(socket.AF_UNIX)
+            self.listener.bind(self.path)
+            os.chmod(self.path, 0o600)
+            self.listener.listen(4)
+            self.retries.clear()
+            self._observe()
+            return self.rewrite(self.command)
         except BaseException:
             self.close()
             raise
+
+    def maintain(self):
+        """Reap and replace a dead observer only. Never launch a second TUI or send input."""
+        if self.listener is None or (self.server is not None and self.server.poll() is not None):
+            return False
+        if self.process is not None and self.process.poll() is None:
+            return True
+        now = time.monotonic()
+        self.retries = [t for t in self.retries if now - t < 60]
+        if len(self.retries) >= 3 or (self.retries and now - self.retries[-1] < 1):
+            return False
+        self.retries.append(now)
+        try:
+            self._stop_observer()
+            self.attempt = self.binding.begin(previous=self.attempt)
+            self._observe()
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._stop_observer()
+            return False
 
     def rewrite(self, command):
         if not self.path:
@@ -376,6 +556,24 @@ class CodexTransport:
                 self.binding.close(self.attempt)  # Invalidate before normal stop.
         except BaseException as error:
             state_error = error
+        try:
+            self._stop_observer()
+        finally:
+            if self.listener is not None:
+                self.listener.close()
+                self.listener = None
+            try:
+                if self.server is not None:
+                    stop_owned_server(self.server)
+                    self.server = None
+            finally:
+                if self.directory is not None:
+                    self.directory.cleanup()
+                    self.directory = None
+        if state_error is not None:
+            raise state_error
+
+    def _stop_observer(self):
         process_error = None
         if self.process is not None:
             process = self.process
@@ -401,8 +599,6 @@ class CodexTransport:
                 if process.stdout:
                     process.stdout.close()
                 self.process = None
-        if state_error is not None:
-            raise state_error
         if process_error is not None:
             raise process_error
 
@@ -426,9 +622,7 @@ def stop_owned_server(process):
 
 
 def serve_relay(arguments):
-    tool, pane, owner, generation, project, attempt, executable, mode, upstream = arguments
-    if mode not in ('remote', 'direct', 'daemon'):
-        raise ValueError('invalid native relay mode')
+    tool, pane, owner, generation, project, attempt, upstream, descriptor = arguments
     binding = Binding(project, tool, pane, owner, generation)
     if not binding.claim(attempt):
         raise ValueError('native relay attempt is obsolete')
@@ -437,64 +631,38 @@ def serve_relay(arguments):
         stopped[0] = True
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, shutdown)
-    temporary, server = None, None
     try:
-        if mode == 'direct':
-            temporary = tempfile.TemporaryDirectory(prefix='ck-native-', dir='/tmp')
-            upstream = str(Path(temporary.name) / 's')
-            server = subprocess.Popen([executable, 'app-server', '--listen', 'unix://' + upstream],
-                                      cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, start_new_session=True)
-            deadline = time.monotonic() + 10
-            while not Path(upstream).exists() and time.monotonic() < deadline and not stopped[0]:
-                if server.poll() is not None:
-                    break
-                time.sleep(.025)
-        elif mode == 'daemon':
-            result = subprocess.run([executable, 'app-server', 'daemon', 'start'], cwd=project,
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-            if result.returncode or len(result.stdout) > 65536:
-                raise ValueError('native daemon unavailable')
-            upstream = json.loads(result.stdout).get('socketPath')
-        if not isinstance(upstream, str) or not Path(upstream).is_absolute():
-            raise ValueError('native Unix endpoint unavailable')
-        # Current native Codex publishes a symlink at the requested endpoint.
-        # Resolve only this explicitly selected endpoint, require a real socket,
-        # and connect to the pinned target. External links/sockets remain owned
-        # by Codex and are never removed by relay cleanup.
-        upstream = str(Path(upstream).resolve(strict=True))
-        if not stat.S_ISSOCK(os.stat(upstream, follow_symlinks=False).st_mode):
-            raise ValueError('native Unix endpoint unavailable')
         rpc = load_module('ck_session_rpc', 'ck-codex-rpc.py')
         home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+        listener = socket.socket(fileno=int(descriptor))
         with rpc.Relay(upstream, project, home / 'sessions',
-                       lambda event: binding.publish(attempt, event)) as relay:
-            print(json.dumps(dict(path=relay.path)), flush=True)
-            while not stopped[0]:
-                record = binding.current(attempt)
-                if not record or not alive(record.get('supervisor'), record.get('supervisor_birth')):
-                    break
+                       lambda event: binding.publish(attempt, event), listener=listener) as relay:
+            os.write(sys.stdout.fileno(), b'1')
+            while not stopped[0] and relay.acceptor.is_alive() and binding.relay_current(attempt):
                 if select.select([sys.stdin], [], [], .25)[0] and not os.read(sys.stdin.fileno(), 1):
                     break
     finally:
         binding.publish(attempt, dict(state='invalid'))
-        if server is not None:
-            stop_owned_server(server)
-        if temporary is not None:
-            temporary.cleanup()
 
 
 def main():
+    if sys.argv[1:2] == ['check-input']:
+        try:
+            return check_input(*sys.argv[2:], sys.stdin.read())
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return 1
     if sys.argv[1:2] == ['relay']:
         serve_relay(sys.argv[2:])
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('prepare', 'select', 'select-feed', 'release'))
+    parser.add_argument('operation', choices=('prepare', 'select', 'select-feed', 'release', 'rotation'))
     parser.add_argument('tool')
     parser.add_argument('pane')
     parser.add_argument('owner')
     parser.add_argument('generation')
     parser.add_argument('project')
+    parser.add_argument('--previous', default='')
+    parser.add_argument('--attempt', default='')
     args = parser.parse_args()
     if args.operation in ('select', 'select-feed') and not args.generation:
         return 3  # Explicit unmanaged/legacy path; not an empty managed result.
@@ -502,6 +670,11 @@ def main():
         binding = Binding(args.project, args.tool, args.pane, args.owner, args.generation)
         if args.operation == 'prepare':
             binding.prepare()
+        elif args.operation == 'rotation':
+            value = binding.rotation_source(args.previous, args.attempt)
+            if not value:
+                return 1
+            sys.stdout.write(value)
         elif args.operation == 'release':
             binding.release()
         else:

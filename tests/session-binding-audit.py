@@ -58,6 +58,26 @@ class SessionBindingAudit(unittest.TestCase):
                                                     project=str(self.project), new_thread=new_thread)))
         return attempt
 
+    def test_rollover_only_accepts_a_fresh_thread_start_on_the_same_live_attempt(self):
+        old = self.transcript()
+        attempt = self.bind(path=old)
+        rotation = self.binding.rotation_source
+        self.assertEqual(rotation(str(old), ''), attempt)
+        self.assertEqual(rotation(str(old), attempt), '')
+        self.assertEqual(rotation('/unbound', ''), '')
+        new = self.sessions / ('rollout-' + B + '.jsonl')
+        event = dict(state='bound', thread_id=B, source=str(new), project=str(self.project))
+        self.assertTrue(self.binding.publish(attempt, event))
+        self.assertEqual(rotation(str(old), attempt), '')  # thread/resume
+        self.assertTrue(self.binding.publish(attempt, dict(event, new_thread=True)))
+        self.assertEqual(rotation(str(old), 'c' * 32), '')
+        self.assertEqual(rotation(str(old), attempt), str(new))
+        self.transcript(B)
+        self.assertEqual(rotation(str(old), attempt), '')  # another user already spoke
+        new.unlink()
+        self.assertTrue(self.binding.publish(attempt, dict(event, new_thread=True, project='/other')))
+        self.assertEqual(rotation(str(old), attempt), '')
+
     def test_managed_claude_and_pi_rollouts_require_exact_live_pane_generation(self):
         watcher_spec = importlib.util.spec_from_file_location('ck_watcher_binding_audit', ROOT / 'ck-watcher.py')
         watcher = importlib.util.module_from_spec(watcher_spec)
@@ -67,12 +87,10 @@ class SessionBindingAudit(unittest.TestCase):
             with self.subTest(tool=tool):
                 if tool == 'claude':
                     directory = self.home / '.claude/projects' / str(self.project).replace('/', '-').replace('.', '-')
-                    sid_key = 'sessionId'
                     session_row = lambda sid: {'type': 'user', 'sessionId': sid, 'cwd': str(self.project),
                                                'message': {'role': 'user', 'content': 'task'}}
                 else:
                     directory = self.home / '.pi/agent/sessions' / ('-' + str(self.project).replace('/', '-') + '-')
-                    sid_key = 'id'
                     session_row = lambda sid: {'type': 'session', 'id': sid, 'cwd': str(self.project)}
                 directory.mkdir(parents=True, exist_ok=True)
                 selected = directory / 'selected.jsonl'
@@ -102,6 +120,111 @@ class SessionBindingAudit(unittest.TestCase):
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '')
+
+    def test_heal_rebound_attempt_requires_same_source_idle_owner_and_no_pause(self):
+        from contextlib import chdir
+        attempt = self.bind()
+        bound = self.binding.current()
+        with chdir(self.project):
+            self.binding.publish(attempt, dict(state='invalid'))
+            self.binding.publish(attempt, dict(state='pending'))
+            self.binding.publish(attempt, bound)
+            self.assertFalse(self.binding.source(for_feed=True))
+            seen = self.binding.current()
+            self.assertEqual(seen['recovery']['source'], bound['source'])
+            self.assertNotEqual(self.m.check_input('%1', str(os.getpid()), 'a'*32, 'ready'), 2)
+            self.assertFalse(self.binding.heal(seen, 'draft', lambda: None))
+            halt = self.binding.directory / 'loop.halt'
+            halt.write_text('operator pause')
+            self.assertFalse(self.binding.heal(seen, 'ready', lambda: None))
+            self.assertEqual(halt.read_text(), 'operator pause')
+            halt.unlink()
+            self.assertTrue(self.binding.heal(seen, 'ready', lambda: None))
+            self.assertFalse(halt.exists())
+            self.assertEqual(self.binding.source(for_feed=True), bound['source'])
+            self.assertEqual(self.binding.current()['recovered'], seen['disconnect'])
+            self.assertFalse(self.binding.heal(seen, 'ready', lambda: None))
+            # Replacing the observer and switching thread cannot acknowledge
+            # the first event or admit a keyboard write to the other thread.
+            replacement = self.binding.begin(previous=attempt)
+            self.binding.claim(replacement)
+            self.binding.publish(replacement, dict(bound, thread_id=B, source=str(self.transcript(B))))
+            self.assertFalse(self.binding.heal(self.binding.current(), 'ready', lambda: None))
+            self.assertFalse(self.binding.source(for_feed=True))
+
+    def test_heal_retries_only_reconnect_on_a_bounded_schedule(self):
+        from contextlib import chdir
+        attempt = self.bind()
+        with chdir(self.project), patch.object(self.m.time, 'time', return_value=100) as now:
+            self.binding.publish(attempt, dict(state='invalid'))
+            calls = []
+            def tick(state):
+                self.binding.heal(self.binding.current(), state, lambda: calls.append(now.return_value))
+            tick('reconnect')
+            now.return_value = 110
+            tick('draft')
+            self.assertFalse(calls)
+            for value in (110, 110, 125, 170, 185, 190):
+                now.return_value = value
+                tick('reconnect')
+            self.assertEqual(calls, [110, 125, 170])
+            self.assertFalse(self.binding.source(for_feed=True))
+
+    def test_heal_screen_requires_live_footer_empty_input_and_visible_cursor(self):
+        screen = '■ Automatic reconnect failed.\n» Ask Codex to do anything\n\n  model · /work\n  ⌃r reconnect · ⌃c quit'
+        classify = self.m.recovery_screen
+        self.assertEqual(classify(screen, (2, 1, 1)), 'reconnect')
+        self.assertEqual(classify(screen.replace('⌃r reconnect · ⌃c quit', '? for shortcuts'), (2, 1, 1)), 'ready')
+        for text, cursor in [(screen.replace('Ask Codex to do anything', 'draft'), (2, 1, 1)),
+                             (screen, (2, 1, 0)), (screen, (2, 2, 1)), (screen, (3, 1, 1)),
+                             (screen.replace('\n\n', '\n  my draft\n'), (2, 1, 1)),
+                             (screen + '\n  Enter to confirm', (2, 1, 1)), ('', (2, 1, 1))]:
+            self.assertEqual(classify(text, cursor), '')
+
+    def test_rapid_rebind_blocks_submit_until_pause_is_durable(self):
+        from contextlib import chdir
+        attempt = self.bind()
+        record = self.binding.current()
+        with chdir(self.project):
+            def probe():
+                return self.m.check_input('%1', str(os.getpid()), 'a' * 32, '» Ask Codex to do anything')
+
+            self.assertEqual(probe(), 0)
+            self.assertTrue(self.binding.publish(attempt, dict(state='pending')))
+            self.assertNotEqual(probe(), 0)
+            self.assertTrue(self.binding.publish(attempt, record))
+            self.assertEqual(probe(), 0, 'ordinary thread selection is not a disconnect')
+            self.assertTrue(self.binding.publish(attempt, dict(state='invalid')))
+            self.assertTrue(self.binding.publish(attempt, dict(state='pending')))
+            self.assertTrue(self.binding.publish(attempt, record))
+            self.assertEqual(probe(), 1, 'rapid rebind must defer input without latching a pause')
+            self.assertEqual(self.binding.source(), record['source'], 'still allow completion evidence')
+            self.assertFalse(self.binding.source(for_feed=True))
+            self.assertTrue(self.binding.park_disconnect(attempt))
+            halt = self.binding.directory / 'loop.halt'
+            self.assertEqual(halt.read_text(), 'transport lost; work preserved')
+            self.assertNotEqual(probe(), 0)
+            halt.unlink()  # explicit operator resume in the isolated project
+            self.assertFalse(self.binding.park_disconnect(attempt))
+            self.assertEqual(probe(), 0, 'a handled disconnect must not re-park a live thread')
+
+    def test_relay_replacement_retains_event_until_halt_is_saved(self):
+        from contextlib import chdir
+        original = self.bind()
+        with chdir(self.project):
+            attempt = self.binding.begin(previous=original)
+            self.assertTrue(self.binding.current().get('disconnect'))
+            self.assertFalse(self.binding.park_disconnect(original))
+            with patch.object(self.m, 'park_transport', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    self.binding.park_disconnect(attempt)
+            self.assertTrue(self.binding.current().get('disconnect'))
+            halt = self.binding.directory / 'loop.halt'
+            halt.write_text('operator pause')
+            self.assertTrue(self.binding.park_disconnect(attempt))
+            self.assertEqual(halt.read_text(), 'operator pause')
+            self.assertFalse(self.binding.current().get('disconnect'))
+            self.assertFalse(self.binding.park_disconnect(attempt))
 
     def test_two_panes_same_directory_keep_distinct_materialized_threads(self):
         other = self.m.Binding(self.project, 'codex', '%2', str(os.getpid()), 'b' * 32)
@@ -353,7 +476,8 @@ class SessionBindingAudit(unittest.TestCase):
                               'else printf \'%s\\n\' \'{"socketPath":"' + str(endpoint) + '"}\'; fi\n')
         executable.chmod(0o755)
         attempt = self.binding.begin()
-        transport = self.m.CodexTransport(self.binding, attempt, [str(executable)], dict(os.environ))
+        transport = self.m.CodexTransport(self.binding, attempt,
+                                         [str(executable), '--remote', 'unix://' + str(endpoint)], dict(os.environ))
         self.addCleanup(transport.close)
         command = transport.start()
         self.assertEqual(command[1:3], ['--remote', 'unix://' + transport.path])
@@ -362,7 +486,7 @@ class SessionBindingAudit(unittest.TestCase):
         self.assertIn(A, resumed)
         return transport, listener
 
-    def fresh_native_fixture(self):
+    def fresh_native_fixture(self, command_args=('--no-daemon',)):
         settings = self.root / 'native-configuration'
         settings.write_text('old-configuration')
         executable = self.root / 'native-config-codex'
@@ -391,10 +515,15 @@ finally:
         env = dict(os.environ, AUDIT_NATIVE_CONFIGURATION=str(settings))
         attempt = self.binding.begin()
         transport = self.m.CodexTransport(self.binding, attempt,
-                                         [str(executable), '--no-daemon'], env)
+                                         [str(executable), *command_args], env)
         self.addCleanup(transport.close)
         transport.start()
         return transport, settings, executable, env
+
+    def test_default_codex_transport_uses_a_private_backend_not_the_managed_daemon(self):
+        transport, _settings, _executable, _env = self.fresh_native_fixture(command_args=())
+        self.assertIsNotNone(transport.server)
+        self.assertEqual(transport.server.args[1:3], ['app-server', '--listen'])
 
     def native_configuration(self, path):
         with socket.socket(socket.AF_UNIX) as client:
@@ -460,6 +589,83 @@ finally:
                 self.assertTrue(endpoint.exists() or endpoint.is_symlink())
                 endpoint.unlink()
                 (self.root / 'upstream.sock').unlink()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process identity probe')
+    def test_live_relay_does_not_die_when_ps_stops_responding(self):
+        # Reproduce a host-wide stall after the original generation was claimed.
+        tools = self.root / 'bin'
+        tools.mkdir()
+        ps = tools / 'ps'
+        ps.write_text('#!/bin/sh\nif [ -e "' + str(tools / 'stall') + '" ]; then exec sleep 8; fi\n'
+                      'exec /bin/ps "$@"\n')
+        ps.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH']):
+            transport, listener = self.start_transport()
+            (tools / 'stall').touch()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(transport.path)
+                with listener.accept()[0] as backend:
+                    backend.settimeout(5)
+                    client.sendall(b'GET / HTTP/1.1\r\n')
+                    self.assertEqual(backend.recv(64), b'GET / HTTP/1.1\r\n')
+                    time.sleep(3.6)
+                    self.assertIsNone(transport.process.poll(), 'lost relay despite a live supervisor')
+                    self.assertTrue(Path(transport.path).is_socket())
+                    backend.sendall(b'HTTP/1.1 101 Switching Protocols\r\n')
+                    self.assertEqual(client.recv(64), b'HTTP/1.1 101 Switching Protocols\r\n')
+
+    def test_killed_observer_keeps_endpoint_for_reconnect_without_replaying_input(self):
+        transport, listener = self.start_transport('symlink')
+        path, attempt, process = transport.path, transport.attempt, transport.process
+        inode = os.lstat(path).st_ino
+        process.kill()
+        process.wait(timeout=4)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(4)
+            client.connect(path)  # A native retry can arrive before the next supervisor tick.
+            self.assertTrue(transport.maintain())
+            self.assertNotEqual(transport.process.pid, process.pid)
+            self.assertNotEqual(transport.attempt, attempt)
+            self.assertEqual(os.lstat(path).st_ino, inode)
+            self.assertFalse(self.binding.close(attempt))
+            self.assertEqual(self.binding.source(for_feed=True), '')
+            with listener.accept()[0] as backend:
+                backend.settimeout(4)
+                client.sendall(b'GET / HTTP/1.1\r\n')
+                self.assertEqual(backend.recv(64), b'GET / HTTP/1.1\r\n')
+        transport.close()
+        self.assertFalse(Path(path).parent.exists())
+        self.assertTrue((self.root / 'upstream.sock').is_socket())
+
+    def test_obsolete_transport_may_not_replace_another_attempt(self):
+        transport, _ = self.start_transport()
+        new = self.binding.begin()
+        transport.process.wait(timeout=4)
+        self.assertFalse(transport.maintain())
+        self.assertEqual(self.binding.current()['attempt'], new)
+        self.assertNotIn('observer', self.binding.current())
+
+    def test_relay_liveness_defers_transient_queries_but_rejects_pid_reuse(self):
+        attempt = self.bind()
+        with patch.object(self.m, 'birth', side_effect=OSError('temporarily unavailable')):
+            self.assertTrue(self.binding.relay_current(attempt))
+            self.assertFalse(self.binding.source(for_feed=True))
+        for value in ('another process', ProcessLookupError()):
+            with patch.object(self.m, 'birth', side_effect=[value]):
+                self.assertFalse(self.binding.relay_current(attempt))
+
+    def test_private_backend_survives_observer_replacement_and_is_reaped_on_close(self):
+        transport, settings, _, _ = self.fresh_native_fixture()
+        path = transport.path
+        settings.write_text('changed')
+        transport.process.terminate()
+        transport.process.wait(timeout=5)
+        self.assertTrue(transport.maintain())
+        self.assertEqual(self.native_configuration(path), 'old-configuration')
+        server = transport.server
+        transport.close()
+        self.assertIsNotNone(server.poll())
 
     def test_transport_binds_only_its_own_rpc_and_reaps_helper_and_socket(self):
         transport, listener = self.start_transport()

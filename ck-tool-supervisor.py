@@ -155,6 +155,24 @@ def record_event(tool, pane, owner, source, event, state):
     return 0
 
 
+def recovery_view(session, expected):
+    """Snapshot ownership and cursor on both sides of the capture."""
+    pane = expected['pane']
+    fmt = ('#{pane_id}\t#{pane_pid}\t#{@codexc_owner}\t#{@codexc_tool}\t#{@codexc_project}'
+           '\t#{pane_dead}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}')
+    def query(*args):
+        return subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=2,
+                              check=True).stdout.rstrip('\n')
+    before = query('display-message', '-p', '-t', pane, fmt)
+    fields = before.split('\t')
+    if len(fields) != 9 or fields[:-3] != [pane, expected['owner'], expected['owner'], 'codex', expected['project'], '0']:
+        return ''
+    screen = query('capture-pane', '-p', '-t', pane)
+    if before != query('display-message', '-p', '-t', pane, fmt):
+        return ''
+    return session.recovery_screen(screen, tuple(map(int, fields[-3:])))
+
+
 def pane_ready(expected):
     try:
         os.kill(int(expected['owner']), 0)
@@ -170,6 +188,10 @@ def pane_ready(expected):
         if screen.returncode:
             return False
         text = screen.stdout.lower()
+        if expected['tool'] == 'codex':
+            session = session_binding()
+            if session and session.disconnected_screen(text):
+                return False
         if expected['tool'] == 'opencode':
             return 'ctrl+p commands' in text
         return 'to interrupt' not in text
@@ -494,6 +516,8 @@ def supervise(tool, pane, owner, command):
         input_open, output_open, recovering = True, True, False
         notice = ''
         preparations = {}
+        available = True
+        next_relay_check = 0.
         while True:
             if requested_stop[0]:
                 return 128 + requested_stop[0]
@@ -540,15 +564,50 @@ def supervise(tool, pane, owner, command):
                     if error.errno != errno.EIO:
                         raise
                     output_open = False
+            # Local transport recovery also runs during a manual pause and is
+            # independent of the (possibly disabled) provider switch policy.
+            now = time.monotonic()
+            if transport is not None and now >= next_relay_check:
+                prior = transport.attempt
+                available = transport.maintain()
+                if prior != transport.attempt or not available:
+                    next_check = 0
+                next_relay_check = now + .25
             if time.monotonic() < next_check:
                 continue
-            next_check = time.monotonic() + poll
+            next_check = time.monotonic() + (min(2, poll) if transport is not None else poll)
             try:
                 os.kill(int(owner), 0)
             except ProcessLookupError:
                 return 143
             event = read_state(path)
             control.update(phase='active', heartbeat=time.time(), source='')
+            if transport is not None:
+                record = binding.current(transport.attempt)
+                if record.get('disconnect'):
+                    try:
+                        anchor = record.get('recovery') or {}
+                        # Let native reconnect finish first. A transient loss
+                        # must not cancel the driver's in-flight reservation.
+                        if available and not pending and not os.path.lexists('.codingkeeper/loop.halt'):
+                            screen = recovery_view(session, expected)
+                            if screen and not (requested_stop[0] or select.select([0] if input_open else [], [], [], 0)[0]):
+                                # Only write to our own child PTY, never to a possibly reused tmux pane.
+                                def retry():
+                                    # The supervisor owns this child PTY. A readable
+                                    # master only means the TUI has output; it is
+                                    # not a reason to suppress Ctrl-R. Suppress
+                                    # only when a human byte is waiting on stdin.
+                                    if not (input_open and select.select([0], [], [], 0)[0]):
+                                        os.write(master, b'\x12')
+                                if binding.heal(record, screen, retry):
+                                    emit('原线程已重连，继续核对当前工单回执。')
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        pass  # Inconclusive ownership, screen or disk state keeps admission closed.
+                if not available or record.get('disconnect') or record.get('state') != 'bound':
+                    control['phase'] = 'waiting_transport'
+                    atomic(control_path, control)
+                    continue
             if matches(event, expected) and event.get('state') == 'error' and baseline.get('configured') and restarts < budget:
                 control.update(phase='waiting_provider', source=event.get('source', ''))
             atomic(control_path, control)
@@ -630,6 +689,9 @@ def supervise(tool, pane, owner, command):
                 continue
             if (requested_stop[0] or Path('.codingkeeper/loop.halt').exists()
                     or module.snapshot(tool, cwd=expected['project'], argv=original_command).get('fingerprint') != updated):
+                continue
+            if transport is not None and (binding.current(transport.attempt) != record or
+                                          binding.source() != event.get('source')):
                 continue
             emit('检测到 provider 配置已更新，正在恢复原会话…')
             control['phase'] = 'restarting'

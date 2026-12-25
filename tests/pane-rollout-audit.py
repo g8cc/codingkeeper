@@ -50,6 +50,27 @@ class PaneRolloutAudit(unittest.TestCase):
             self.assertEqual(WATCHER.unique_project_rollout(
                 self.sessions, self.project, owner='12345'), '')
 
+    def test_invalid_path_or_cwd_does_not_hide_the_owned_transcript(self):
+        cycle = self.sessions / 'cycle'
+        cycle.symlink_to(cycle.name)
+        malformed = self.sessions / 'bad.jsonl'
+        malformed.write_text(json.dumps({'type': 'user', 'cwd': '/bad\x00path'}) + '\n')
+        for bad in (cycle / 'child.jsonl', malformed):
+            with self.subTest(path=bad), patch.object(WATCHER, 'pane_open_files',
+                                                      return_value=[str(bad), str(self.first)]):
+                self.assertEqual(WATCHER.unique_project_rollout(
+                    self.sessions, self.project, owner='12345'), str(self.first))
+
+    def test_cyclic_session_directory_cannot_supply_a_rollout(self):
+        cycle = self.root / 'cycle'
+        cycle.symlink_to(cycle.name)
+        with self.subTest(selector='project'):
+            self.assertEqual(WATCHER.unique_project_rollout(cycle, self.project), '')
+        with self.subTest(selector='managed'), patch.object(
+                WATCHER, 'managed_file_record', return_value={'session_id': 'first'}):
+            self.assertEqual(WATCHER.managed_file_rollout(
+                'pi', cycle, self.project, '%1', '12345', 'a' * 32), '')
+
     def test_codex_pane_without_open_file_proof_does_not_select_old_session(self):
         codex = self.sessions / 'old.jsonl'
         codex.write_text(json.dumps({'type': 'session_meta', 'payload': {

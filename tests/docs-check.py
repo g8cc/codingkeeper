@@ -7,7 +7,6 @@ link integrity, not rewritten to match current runtime defaults.
 """
 from pathlib import Path
 import re
-import sys
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]

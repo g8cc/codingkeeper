@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import secrets
 import stat
-import sys
 
 ROOT = Path(__file__).resolve().parent
 def module(name, filename):

@@ -129,12 +129,20 @@ pane_alive() { [ -n "$(tmux display-message -p -t "$1" '#{pane_id}' 2>/dev/null)
 # Busy markers verified live: codex "esc to interrupt", claude "ctrl+c to
 # interrupt", pi "...to interrupt" (all share the substring); opencode's
 # footer shows "tok/s" only while a turn streams
+codex_transport_waiting() {
+    [ "$CODEXC_TOOL" = codex ] && [ -n "${CK_PROVIDER_GENERATION:-}" ] || return 1
+    ! ck_codex_input_ready "$1"
+}
+
 pane_busy() {
+    local screen
     case "$CODEXC_TOOL" in
         # opencode's "tok/s" footer persists in the visible transcript after a
         # turn ends; the reliable signal is that the "ctrl+p commands" status
         # hint disappears while a turn streams
         opencode) ! tmux capture-pane -p -t "$1" 2>/dev/null | grep -q "ctrl+p commands" ;;
+        codex)    screen="$(tmux capture-pane -p -t "$1" 2>/dev/null)" || return 0
+                  ! ck_codex_screen_ready "$1" "$screen" || [[ "$screen" == *"to interrupt"* ]] ;;
         *)        tmux capture-pane -p -t "$1" 2>/dev/null | grep -q "to interrupt" ;;
     esac
 }
@@ -146,8 +154,17 @@ feed_msg() {  # $1=pane $2=one-line message
         log "dry: would feed -> $2"
         return 0
     fi
-    tmux send-keys -t "$1" -l "$2" || return 1
+    local text="$2"
+    [ "$CODEXC_TOOL" != codex ] || ck_codex_input_ready "$1" || return 1
+    if [ "$CODEXC_TOOL" = codex ]; then
+        # A busy Codex can read the whole burst and Enter together despite
+        # the delay. Delimit the paste so Enter cannot become a draft newline.
+        case "$text" in *$'\033[200~'*|*$'\033[201~'*) return 1 ;; esac
+        text=$'\033[200~'"$text"$'\033[201~'
+    fi
+    tmux send-keys -t "$1" -l -- "$text" || return 1
     sleep 0.4
+    [ "$CODEXC_TOOL" != codex ] || ck_codex_input_ready "$1" || return 1
     tmux send-keys -t "$1" Enter || return 1
 }
 
@@ -330,13 +347,21 @@ find_rollout() {  # $1=pane -> prints path or nothing
 # Counting all terminal events each poll was O(total history), and counting
 # sidechain/tool-use messages falsely refreshed an older completion.
 turn_status_file() {  # $1=tool $2=rollout $3=message output
-    python3 - "$1" "$2" "$3" <<'PYEOF'
-import json, os, sys
-tool, rollout, msg_out = sys.argv[1:]
+    python3 - "$1" "$2" "$3" "$CK_COMMON_DIR/ck-provider.py" "${4:-}" <<'PYEOF'
+import json, os, runpy, sys
+tool, rollout, msg_out, provider_path, pinned_end = sys.argv[1:]
+
+def failed(detail):
+    return 'session_limit' if runpy.run_path(provider_path)['error_is_session_limit'](detail) else 'error'
+
 status, message, token = "none", "", 0
 try:
     with open(rollout, "rb") as fh:
         end = fh.seek(0, os.SEEK_END)
+        if pinned_end:
+            if not pinned_end.isdecimal() or not 0 < int(pinned_end) <= end:
+                raise OSError('invalid recheck boundary')
+            end = int(pinned_end)
         start, chunks, lines = end, [], 0
         while start > 0 and lines < 400 and end - start < 4 * 1024 * 1024:
             size = min(65536, start)
@@ -367,13 +392,14 @@ try:
                 continue
             kind = payload.get("type")
             if kind in ("turn_aborted", "task_aborted", "error"):
-                status = "error"
+                status = failed(payload) if kind == "error" else "error"
+                token = event_end
                 break
             if kind in ("task_started", "turn_started", "user_message") or (item.get("type") == "response_item" and payload.get("role") == "user"):
                 break
             if kind != "task_complete":
                 continue
-            status = "error" if payload.get("error") else "clean"
+            status = failed(payload["error"]) if payload.get("error") else "clean"
             message = payload.get("last_agent_message")
         elif tool == "claude":
             if item.get("isSidechain"):
@@ -386,7 +412,7 @@ try:
             if not isinstance(payload, dict):
                 break
             if item.get("isApiErrorMessage"):
-                status = "error"
+                status, token = failed(payload), event_end
                 break
             content = payload.get("content")
             if not isinstance(content, list):
@@ -407,7 +433,8 @@ try:
                 continue
             reason = payload.get("stopReason")
             if reason in ("error", "aborted", "length"):
-                status = "error"
+                status = failed(payload.get("errorMessage") or payload.get("error")) if reason == "error" else "error"
+                token = event_end
                 break
             if reason != "stop":
                 break  # toolUse belongs to an unfinished turn
@@ -417,6 +444,9 @@ try:
             status = "clean"
         token = event_end
         break
+    if status == "session_limit":
+        with open(msg_out + ".tok", "w") as out:
+            out.write(str(token))
     if status == "clean":
         with open(msg_out, "w", encoding="utf-8") as out:
             out.write(message if isinstance(message, str) else "")
@@ -435,8 +465,8 @@ turn_status_pi() { turn_status_file pi "$@"; }
 # msg json decides — error{...} means failed turn, time.finish means done;
 # the final text lives in storage/part/<sid>/<mid>/*.json text parts
 turn_status_opencode() {  # $1=session id $2=msg_out_file
-    python3 - "$1" "$OPENCODE_DIR/opencode.db" "$2" <<'PYEOF'
-import json, sqlite3, sys
+    python3 - "$1" "$OPENCODE_DIR/opencode.db" "$2" "$CK_COMMON_DIR/ck-provider.py" <<'PYEOF'
+import json, runpy, sqlite3, sys
 sid, db, msg_out = sys.argv[1], sys.argv[2], sys.argv[3]
 status = "none"
 try:
@@ -461,6 +491,10 @@ try:
             raise SystemExit(0)
         if d.get("error") or d.get("finish") == "error":
             status = "error"
+            if runpy.run_path(sys.argv[4])["error_is_session_limit"](d.get("error")):
+                status = "session_limit"
+                with open(msg_out + ".tok", "w") as tok:
+                    tok.write(str(row[1]))
         elif d.get("finish") == "stop":
             content = d.get("content")
             content = content if isinstance(content, list) else []
@@ -507,13 +541,15 @@ turn_status() {  # $1=rollout $2=msg_out_file
 # 顶部任务横幅（类 Claude Code 任务面板）: pane-border-status top 常驻一行，
 # 随状态机每次变化刷新; # 转义为 ## 防 tmux 格式展开。CODEXC_BANNER=0 关闭。
 banner_set() {  # $1=横幅文本
-    [ "${CODEXC_BANNER:-1}" = "1" ] || return 0
-    local txt="${1//#/##}"
-    tmux set-option -p -t "$pane" pane-border-status top 2>/dev/null
-    tmux set-option -p -t "$pane" pane-border-format " 🔥 $txt" 2>/dev/null
+    # The desktop and CLI need task state even with the tmux border disabled.
+    if [ "${CODEXC_BANNER:-1}" = "1" ]; then
+        local txt="${1//#/##}"
+        tmux set-option -p -t "$pane" pane-border-status top 2>/dev/null
+        tmux set-option -p -t "$pane" pane-border-format " 🔥 $txt" 2>/dev/null
+    fi
     local active=0
     case "$1" in 📋*|🔧*|🔍*|🔥*) active=1 ;; esac
-    status_write "$1" "${CODEXC_TOOL:-codex}" "$active" "${CK_TURN_TS:-0}"
+    status_write "$1" "${CODEXC_TOOL:-codex}" "$active" "${CK_TURN_TS:-0}" "${2:-}"
     return 0
 }
 
@@ -568,6 +604,116 @@ tui_loop_cleanup() {
     loop_cleanup
 }
 
+# Only the live relay can certify a fresh thread/start (never a resumed,
+# pre-existing, sibling or manually supplied rollout). One attempt per leaf.
+codex_rotation_source() {
+    local owner
+    [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] &&
+        [ -z "${CODEXC_LOOP_ROLLOUT:-}" ] && [ -n "$feed_path" ] || return 1
+    owner="$(tmux show-option -p -v -t "$pane" @codexc_owner)" || return 1
+    [ "$(tmux show-option -p -v -t "$pane" @codexc_project)" = "$(pwd -P)" ] &&
+        [ "$(tmux show-option -p -v -t "$pane" @codexc_tool)" = codex ] || return 1
+    python3 "$CK_SESSION_BINDING_SCRIPT" rotation codex "$pane" "$owner" "$CK_PROVIDER_GENERATION" "$(pwd -P)" \
+        --previous "$feed_path" --attempt "${2:-}"
+}
+
+codex_composer_ready() {
+    # Fail closed on an unfamiliar UI, an open dialog or an unsubmitted draft.
+    local screen cursor
+    screen="$(tmux capture-pane -p -t "$pane")" || return 1
+    ck_codex_screen_ready "$pane" "$screen" || return 1
+    cursor="$(tmux display-message -p -t "$pane" '#{cursor_x},#{cursor_y},#{cursor_flag}')" || return 1
+    printf '%s\n' "$screen" | python3 -c '
+import sys
+lines = sys.stdin.read().splitlines()
+column, row, visible = map(int, sys.argv[2].split(","))
+markers = ("›", "»")
+expected = tuple(marker + " " + sys.argv[1] for marker in markers)
+# A title can wrap. Anchor on the live cursor instead of searching scrollback.
+footer = [line.strip() for line in lines[row + 2:] if line.strip()]
+expected_column = 2 if sys.argv[1] == "Ask Codex to do anything" else len(sys.argv[1]) + 2
+ready = (visible == 1 and column == expected_column
+         and 0 <= row < len(lines) - 1 and lines[row].rstrip() in expected
+         and not lines[row + 1].strip() and 1 <= len(footer) <= 4
+         and (" · " in footer[0] or "? for shortcuts" in footer[0])
+         and not any(line.startswith(markers) or "to interrupt" in line for line in footer))
+sys.exit(0 if ready else 1)
+' "$1" "$cursor"
+}
+
+codex_compact() {
+    local attempt baseline waited=0 size status token prompt
+    [ "$CODEXC_TOOL" = codex ] && [ "$CODEXC_LOOP_DRY" != 1 ] && [ "$CODEXC_NATIVE_READY_TIMEOUT" -gt 0 ] &&
+        [ "${CODEXC_SESSION_ROLLOVER:-1}" = 1 ] && [ "${CODEXC_PROVIDER_RECOVERY:-1}" = 1 ] &&
+        [ -n "${CODEXC_LEAF_EVIDENCE_DIR:-}" ] && [ "$compacted_leaf" != "$CODEXC_LEAF_EVIDENCE_DIR" ] &&
+        [ ! -e "$CODEXC_LEAF_EVIDENCE_DIR/session-rollover.json" ] || return 1
+    attempt="$(codex_rotation_source current)" && [ -n "$attempt" ] || return 1
+    codex_composer_ready 'Ask Codex to do anything' || return 1
+    baseline="$(terminal_count "$feed_path")" || return 1
+    ck_run_check && [ "$(codex_rotation_source current)" = "$attempt" ] &&
+        [ "$(terminal_count "$feed_path")" = "$cur_size" ] && codex_composer_ready 'Ask Codex to do anything' || return 1
+    tmux send-keys -t "$pane" -l /compact || return 1
+    sleep 0.4
+    ck_run_check && [ "$(codex_rotation_source current)" = "$attempt" ] && codex_composer_ready /compact || return 1
+    tmux send-keys -t "$pane" Enter || return 1
+    # A clean compact can still leave the provider's turn cap in place.
+    # If the retried worker hits it, rotate once rather than compacting again.
+    compacted_leaf="$CODEXC_LEAF_EVIDENCE_DIR"
+    log "session turn limit: trying /compact in the current Codex thread"
+    status_write "会话轮次已满，正在尝试压缩当前会话" codex 0 0 waiting_provider 0
+    while [ "$waited" -lt "$CODEXC_NATIVE_READY_TIMEOUT" ]; do
+        sleep 1; waited=$((waited+1))
+        ck_run_check && [ "$(codex_rotation_source current)" = "$attempt" ] || return 1
+        size="$(terminal_count "$feed_path")" || return 1
+        [ "$size" -gt "$baseline" ] || continue
+        : > "$msgfile"
+        status="$(turn_status "$feed_path" "$msgfile")"
+        case "$status" in
+            clean)
+                token="$(cat "$msgfile.tok" 2>/dev/null || echo 0)"
+                case "$token" in ''|*[!0-9]*) token=0 ;; esac
+                [ "$token" -gt "$baseline" ] && codex_composer_ready 'Ask Codex to do anything' || continue
+                prompt="$(session_handoff_prompt "$sent_request" "$sent_phase")" || return 1
+                feed_turn "$prompt" "$sent_phase" || return 1
+                sts_path=""; sts_size=-1; sts_val=""; done_path=""; done_size=0; errored_since=0
+                banner_set "📋 已压缩当前会话，继续原工单 — $task"
+                log "session turn limit: compact completed; resubmitted current leaf on the same Codex thread"
+                return 0
+                ;;
+            session_limit|error) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+codex_rollover() {
+    local attempt fresh="" waited=0 prompt
+    [ "$CODEXC_TOOL" = codex ] && [ "$CODEXC_LOOP_DRY" != 1 ] && [ "$CODEXC_NATIVE_READY_TIMEOUT" -gt 0 ] || return 1
+    attempt="$(codex_rotation_source current)" && [ -n "$attempt" ] || return 1
+    codex_composer_ready 'Ask Codex to do anything' || return 1
+    session_rollover_reserve codex || return 1
+    log "session turn limit: awaiting a new Codex thread for the current leaf"
+    status_write "会话轮次已满，正在新会话续接当前工单" codex 0 0 waiting_provider 0
+    ck_run_check && [ "$(codex_rotation_source current)" = "$attempt" ] &&
+        [ "$(terminal_count "$feed_path")" = "$cur_size" ] && codex_composer_ready 'Ask Codex to do anything' || return 1
+    tmux send-keys -t "$pane" -l /new || return 1
+    sleep 0.4
+    ck_run_check && [ "$(codex_rotation_source current)" = "$attempt" ] && codex_composer_ready /new || return 1
+    tmux send-keys -t "$pane" Enter || return 1
+    while [ "$waited" -lt "$CODEXC_NATIVE_READY_TIMEOUT" ]; do
+        sleep 1; waited=$((waited+1))
+        ck_run_check || return 1
+        fresh="$(codex_rotation_source fresh "$attempt")" || continue
+        [ -n "$fresh" ] && [ "$fresh" != "$feed_path" ] && codex_composer_ready 'Ask Codex to do anything' || continue
+        prompt="$(session_handoff_prompt "$sent_request" "$sent_phase")" || return 1
+        feed_turn "$prompt" "$sent_phase" "$fresh" || return 1
+        sts_path=""; sts_size=-1; sts_val=""; done_path=""; done_size=0; errored_since=0
+        banner_set "📋 已在新会话续接 — $task"
+        return 0
+    done
+    return 1
+}
+
 # Snapshot BEFORE every feed, including feedback. A worker may finish before
 # send-keys returns; taking the baseline afterwards loses that completion.
 feed_turn() {
@@ -593,27 +739,126 @@ feed_turn() {
             return 1
         fi
     fi
+    if [ -n "${3:-}" ]; then
+        [ "$rollout" = "$3" ] && [ ! -e "$3" ] && ck_run_check || return 1
+    fi
+    recheck_size=""; recheck_record=""; recheck_end=""
     feed_path="$rollout"
     feed_size="$(terminal_count "$rollout")"
     last_path="$rollout"
     last_size="$(rollout_size "$rollout")"
     busy_path="$last_path"; busy_size="$last_size"
     feed_started=$(date +%s)
+    work_heartbeat=$feed_started
     last_progress_ts=$feed_started
     provider_wait_at=0; provider_wait_seconds=0
     tui_usage_begin "$1" "${2:-worker}" || return 1
+    if [ -n "${3:-}" ] && { ! ck_run_check || [ "$(find_rollout "$pane" feed)" != "$3" ] || [ -e "$3" ] || ! codex_composer_ready 'Ask Codex to do anything'; }; then
+        tui_usage_finish cancelled 125
+        return 1
+    fi
+    review_interruptions=0
+    sent_request="$1"; sent_phase="${2:-worker}"
     if ! feed_msg "$pane" "$1"; then
         tui_usage_finish failed 1 || return 1
         return 1
+    fi
+    if [ "$sent_phase" = repair ]; then
+        banner_set "🔧 反馈修复中${task:+ — $task}" repair
     fi
 }
 
 # 状态快照: 桌面面板(menu bar app)的数据源, 每次状态变化即覆盖写
 # 项目登记表: 桌面面板发现项目的机制
+recheck_source() {
+    local source owner
+    [ "$CODEXC_TOOL" = codex ] && [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] &&
+        [ -z "${CODEXC_LOOP_ROLLOUT:-}" ] && [ "$CODEXC_LOOP_DRY" != 1 ] || return 1
+    owner="$(tmux show-option -p -v -t "$pane" @codexc_owner)" || return 1
+    [ "$(tmux show-option -p -v -t "$pane" @codexc_project)" = "$(pwd -P)" ] &&
+        [ "$(tmux show-option -p -v -t "$pane" @codexc_tool)" = codex ] || return 1
+    source="$(python3 "$CK_SESSION_BINDING_SCRIPT" select codex "$pane" "$owner" "$CK_PROVIDER_GENERATION" "$(pwd -P)")" || return 1
+    [ -n "$source" ] || return 1
+    python3 - "$source" ".codingkeeper/session-${pane#%}.json" <<'PYBIND'
+import json, sys
+with open(sys.argv[2]) as file:
+    binding = json.load(file)
+if binding['source'] != sys.argv[1]:
+    raise SystemExit(1)
+print(binding['source'] + '\t' + binding['thread_id'])
+PYBIND
+}
+
+recheck_unchanged() {
+    [ -n "$recheck_record" ] || return 0
+    local binding thread source current
+    binding="$(recheck_source)" || return 1
+    IFS="$TAB" read -r source thread <<< "$binding"
+    [ "$source" = "$feed_path" ] || return 1
+    current="$(python3 "$CK_COMMON_DIR/ck-tui-review.py" recheck "$CODEXC_RECHECK_TURN" "$source" "$thread")" || return 1
+    [ "$current" = "$recheck_record" ]
+}
+
+discover_completed_turn() {
+    local binding source thread result
+    codex_composer_ready 'Ask Codex to do anything' || return 125
+    binding="$(recheck_source)" || return 125
+    IFS="$TAB" read -r source thread <<< "$binding"
+    result="$(python3 "$CK_COMMON_DIR/ck-tui-review.py" discover "$source" "$thread")" || return 1
+    case "$result" in
+        wait) return 125 ;;
+        none) return 0 ;;
+        ''|*[!a-f0-9]*) return 1 ;;
+    esac
+    recheck_turn="$result"
+}
+
+restore_completed_turn() {
+    local binding thread restored ident fuel pin
+    binding="$(recheck_source)" || return 1
+    IFS="$TAB" read -r feed_path thread <<< "$binding"
+    restored="$(python3 "$CK_COMMON_DIR/ck-tui-review.py" recheck "$recheck_turn" "$feed_path" "$thread")" || return 1
+    read -r ident feed_size recheck_size task_b64 fuel pin recheck_end <<< "$restored"
+    [ -n "$ident" ] && [ -n "$fuel" ] && [ -n "$pin" ] || return 1
+    case "$recheck_turn" in *@*) [ -n "$recheck_end" ] || return 1 ;; esac
+    recheck_record="$restored"
+    CODEXC_RECHECK_TURN="$recheck_turn"
+    CODEXC_LEAF_EVIDENCE_DIR="$PWD/.codingkeeper/evidence/$ident"
+    export CODEXC_LEAF_EVIDENCE_DIR
+    if [ "$task_b64" = - ]; then
+        task_b64=""; task_kind=idle; BURN_PROMPT_ID="$fuel"
+        BURN_PROMPT="$(cat "$CODEXC_LEAF_EVIDENCE_DIR/goal.txt")" || return 1
+        task="(idle 持续改进: $fuel)"
+    else
+        task_kind=queue
+        task="$(python3 -c 'import base64,sys; sys.stdout.write(base64.b64decode(sys.argv[1]).decode())' "$task_b64")" || return 1
+    fi
+    [ "$(find_rollout "$pane")" = "$feed_path" ] && leaf_verify && ck_run_check || return 1
+    rollout="$feed_path"; CK_TURN_TS=$(date +%s); last_progress_ts=$CK_TURN_TS
+    mode=task; phase=gate; recheck_turn=""
+    log "rechecking completed worker $ident from gate; no worker input sent"
+}
+
+# A machine may wake up after the deadline with the result already on disk.
+# Do not accept it here. The normal path must still verify the result, run
+# the gate and perform all reviews. A stale, busy or unrelated turn times out.
+fresh_completion_at_deadline() {
+    local offset
+    [ -n "$feed_path" ] && [ "$rollout" = "$feed_path" ] && pane_idle "$pane" || return 1
+    [ "$(turn_status "$rollout" "$msgfile" "$recheck_end")" = clean ] || return 1
+    offset="$(cat "$msgfile.tok" 2>/dev/null)" || return 1
+    case "$offset" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$offset" -gt "$feed_size" ] || return 1
+    # Force a fresh read, including after an incomplete/transient read of
+    # the same file size right before the deadline.
+    sts_size=-1; last_size=-1
+}
+
 run_driver() {  # $1=pane
-    local pane="$1" rollout msgfile status marker
+    local pane="$1" rollout msgfile status marker sent_request="" sent_phase=worker
+    local compacted_leaf=""
     local mode="idle" phase="" task="" task_b64="" gate_rounds=0 review_rounds=0 parse_retries=0
-    local zero_streak=0 errored_since=0 empty_logged=0 halted_logged=0
+    local zero_streak=0 errored_since=0 empty_logged=0 halted_logged=0 review_interruptions=0
     # watermark of the already-consumed task_complete event: a stale
     # completion must never be re-processed after feeding a fix back
     local done_path="" done_size=0
@@ -629,11 +874,13 @@ run_driver() {  # $1=pane
     # otherwise a previous task's stale completion could be accepted when a
     # fed turn dies without emitting its own terminal event
     local feed_size=0 feed_path="" feed_started=0 busy_path="" busy_size=0
-    local provider_wait_at=0 provider_wait_seconds=0 provider_waiting=0 turn_now=0
+    local provider_wait_at=0 provider_wait_seconds=0 provider_waiting=0 turn_now=0 work_heartbeat=0
     # turn_status 结果缓存: rollout 只追加不改写, (路径,大小) 相同则状态必然
     # 相同 — 跳过整文件重扫 (长会话 rollout 可达数十 MB, 此前每个轮询全量读)
     local sts_path="" sts_size=-1 sts_val=""
     local gate_out review_out rc bugs cur_size changed
+    local discover_turn=0 discover_since=0
+    local recheck_turn="${CODEXC_RECHECK_TURN:-}" recheck_size="" recheck_record="" recheck_end=""
 
     mkdir -p ".codingkeeper" 2>/dev/null || return 1
     runner_lock_acquire || return 1
@@ -647,6 +894,11 @@ run_driver() {  # $1=pane
         loop_pause "automatic runner park" || return 1
         log "parked: acceptance recovery or required gate failed"
         return 1
+    fi
+    if [ -z "$recheck_turn" ] && [ -f .codingkeeper/active-leaf.json ] && [ "$CODEXC_TOOL" = codex ] &&
+       [ -n "${CK_PROVIDER_GENERATION:-}" ] && [ -n "${CK_SESSION_BINDING_SCRIPT:-}" ] &&
+       [ -z "${CODEXC_LOOP_ROLLOUT:-}" ] && [ "$CODEXC_LOOP_DRY" != 1 ]; then
+        discover_turn=1
     fi
     # sweep temp files left by kill -9'd drivers (the EXIT trap cannot run then)
     rm -f ".codingkeeper"/.loop-msg.* ".codingkeeper"/.loop-gate.* ".codingkeeper"/.loop-review.* 2>/dev/null
@@ -674,10 +926,24 @@ run_driver() {  # $1=pane
             continue
         fi
         halted_logged=0
+        if codex_transport_waiting "$pane"; then
+            # Keep the reservation and cursor. A backend may finish while the
+            # TUI is reconnecting. Never send Ctrl+C, a retry, or a new task.
+            turn_now=$(date +%s)
+            if [ "$provider_wait_at" -gt 0 ] && [ "$turn_now" -gt "$provider_wait_at" ]; then
+                provider_wait_seconds=$((provider_wait_seconds + turn_now - provider_wait_at))
+            fi
+            provider_wait_at=$turn_now; last_progress_ts=$turn_now; errored_since=0
+            [ ! -e .codingkeeper/loop.halt ] || continue
+            status_write "等待确认本地 Codex 连接" codex 0 0 waiting_transport 0
+            continue
+        fi
         if ! ck_run_check; then
             provider_wait_at=0
             if [ "$mode" = task ] && [ "$phase" = work ]; then
-                tmux send-keys -t "$pane" C-c 2>/dev/null || true
+                if [ "$CODEXC_TOOL" != codex ] || ck_codex_input_ready "$pane"; then
+                    tmux send-keys -t "$pane" C-c 2>/dev/null || true
+                fi
                 tui_usage_finish cancelled 125 || return 1
                 mode="idle"; phase=""; CK_TURN_TS=0
             fi
@@ -714,7 +980,8 @@ run_driver() {  # $1=pane
                     provider_wait_seconds=$((provider_wait_seconds + turn_now - provider_wait_at))
                 fi
             fi
-            if [ $((turn_now - feed_started - provider_wait_seconds)) -ge "$CODEXC_TURN_TIMEOUT" ]; then
+            if [ $((turn_now - feed_started - provider_wait_seconds)) -ge "$CODEXC_TURN_TIMEOUT" ] &&
+               ! fresh_completion_at_deadline; then
                 tui_usage_finish timeout 124 || return 1
                 log "parked: worker turn exceeded ${CODEXC_TURN_TIMEOUT}s"
                 notify "循环挂起: 回合超过 ${CODEXC_TURN_TIMEOUT}s — $task"
@@ -730,6 +997,12 @@ run_driver() {  # $1=pane
             fi
             if [ "$provider_wait_at" -gt 0 ]; then
                 status_write "📋 $task ｜ 执行恢复" "$CODEXC_TOOL" 1 "${CK_TURN_TS:-0}" working 0
+                work_heartbeat=$turn_now
+            elif [ $((turn_now - work_heartbeat)) -ge 30 ]; then
+                # The watcher yields status.json to this driver. Pulse before a
+                # busy pane skips the rest of this poll, without faking progress.
+                status_touch
+                work_heartbeat=$turn_now
             fi
         fi
         provider_wait_at=0
@@ -744,6 +1017,29 @@ run_driver() {  # $1=pane
             continue
         fi
 
+        if [ "$mode" = idle ] && [ "$discover_turn" = 1 ]; then
+            discover_completed_turn; rc=$?
+            if [ "$rc" = 125 ]; then
+                [ "$discover_since" != 0 ] || discover_since=$(date +%s)
+                if [ $(( $(date +%s) - discover_since )) -lt "$CODEXC_TURN_TIMEOUT" ]; then
+                    status_write "检查原回合和输入框，未重新投递" codex 0 0 waiting_transport 0
+                    continue
+                fi
+            fi
+            discover_turn=0
+            if [ "$rc" != 0 ]; then
+                log "parked: unfinished worker could not be reconciled, no new input sent"
+                mode=halt; loop_pause "worker recheck mismatch" || return 1
+                continue
+            fi
+        fi
+        if [ "$mode" = idle ] && [ -n "$recheck_turn" ]; then
+            if ! restore_completed_turn; then
+                log "parked: recheck identity, completion or candidate mismatch"
+                mode=halt; loop_pause "worker recheck mismatch" || return 1
+                continue
+            fi
+        fi
         if [ "$mode" = "idle" ]; then
             if ! line="$(queue_next ".codingkeeper/queue.md")"; then
                 log "parked: queue read failed"
@@ -826,6 +1122,10 @@ run_driver() {  # $1=pane
         # Inspect progress before applying the stall timeout: a long turn may
         # have finished while the TUI was busy for more than LOOP_STALL.
         cur_size=$(rollout_size "$rollout")
+        if [ -n "$recheck_size" ] && [ "$cur_size" != "$recheck_size" ]; then
+            mode=halt; loop_pause "worker recheck mismatch" || return 1
+            continue
+        fi
         if [ "$rollout" != "$last_path" ] || [ "$cur_size" != "$last_size" ]; then
             activity=1
             last_progress_ts=$(date +%s)
@@ -853,7 +1153,7 @@ run_driver() {  # $1=pane
             status="$sts_val"   # 文件未增长 → 状态不变, 复用上次解析 (msgfile 内容亦未变)
         else
             : > "$msgfile"
-            status="$(turn_status "$rollout" "$msgfile")"
+            status="$(turn_status "$rollout" "$msgfile" "$recheck_end")"
             sts_path="$rollout"; sts_size="$cur_size"; sts_val="$status"
         fi
         case "$status" in
@@ -865,6 +1165,24 @@ run_driver() {  # $1=pane
                     continue
                 fi
                 log "turn outcome not visible yet; waiting"
+                continue
+                ;;
+            session_limit)
+                token="$(cat "$msgfile.tok" 2>/dev/null || echo 0)"
+                case "$token" in ''|*[!0-9]*) token=0 ;; esac
+                if [ "$phase" = work ] && [ "$activity" = 1 ] && [ "$token" -gt "$feed_size" ]; then
+                    tui_usage_finish failed 1 || { loop_pause "usage ledger unavailable"; return 1; }
+                    if ! codex_compact; then
+                        # /compact may append a failed event to the same rollout.
+                        # Rebase the guarded /new attempt on that observed state.
+                        cur_size="$(terminal_count "$feed_path")"
+                        if ! codex_rollover; then
+                            log "parked: session turn limit, handoff unavailable or already attempted"
+                            mode="halt"; phase=""
+                            loop_pause "session turn limit" || return 1
+                        fi
+                    fi
+                fi
                 continue
                 ;;
             error)
@@ -945,6 +1263,12 @@ run_driver() {  # $1=pane
                         mode="idle"; phase=""
                         continue
                     fi
+                    if ! turn_has_evidence "$msgfile"; then
+                        log "parked: idle change missing evidence; work preserved"
+                        mode="halt"; phase=""
+                        loop_pause "idle change missing evidence; work preserved" || return 1
+                        continue
+                    fi
                     idle_count=0   # real work happened despite/because of the prompt
                     log "idle turn produced real work — gate and review apply"
                 fi
@@ -967,12 +1291,20 @@ run_driver() {  # $1=pane
 
         if [ "$phase" = "work" ] || [ "$phase" = "gate" ]; then
             phase="gate"
+            if ! leaf_save_output "$msgfile" worker-final; then
+                mode=halt; loop_pause "worker final evidence unavailable" || return 1
+                continue
+            fi
             banner_set "🔧 gate 验收中 — $task"
             status_write "🔧 gate 验收中 — $task" "$CODEXC_TOOL" 1 "${CK_TURN_TS:-0}" gate 0
-            leaf_gate_run "$gate_out"
+            leaf_gate_run "$gate_out" "${recheck_record:+recheck}"
             rc=$?
             last_progress_ts=$(date +%s)
             [ "$rc" != 125 ] || continue
+            if ! recheck_unchanged; then
+                mode=halt; loop_pause "worker recheck mismatch" || return 1
+                continue
+            fi
             if [ "$rc" = 126 ]; then
                 log "parked: gate candidate changed or evidence failed"
                 mode="halt"; loop_pause "automatic runner park" || return 1
@@ -989,7 +1321,7 @@ run_driver() {  # $1=pane
                 fi
                 banner_set "🔧 gate 修复中 (第 $gate_rounds/$CODEXC_GATE_RETRIES 轮) — $task"
                 log "gate failed (round $gate_rounds/$CODEXC_GATE_RETRIES) rc=$rc"
-                if feed_turn "[codexc-loop] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请修复后以 TASK_RESULT: DONE 结尾" repair; then
+                if feed_turn "[codexc-loop] gate 未通过(第 $gate_rounds 次): $(gate_tail "$gate_out") —— 请核对本工单 evidence 中的完整日志，修复后单列一行 证据: 写出复验结果，末行以 TASK_RESULT: DONE 结尾" repair; then
                     last_progress_ts=$(date +%s)
                 else
                     log "gate feedback deferred (pane busy?) — will retry when the rollout grows"
@@ -1020,6 +1352,31 @@ run_driver() {  # $1=pane
                 review_rounds=$((review_rounds - 1))
                 continue
             fi
+            if [ "$bugs" = interrupted ]; then
+                # A process death is neither a verdict nor a worker failure.
+                # Keep the two retries per worker receipt separate from the
+                # parse budget and never credit an interrupted zero streak.
+                zero_streak=0
+                review_rounds=$((review_rounds - 1))
+                review_interruptions=$((review_interruptions + 1))
+                if ! leaf_verify; then
+                    mode=halt; loop_pause "review changed candidate" || return 1
+                elif [ "$review_interruptions" -gt 2 ]; then
+                    log "parked: review process interrupted three times; candidate preserved"
+                    mode=halt; loop_pause "review process interrupted" || return 1
+                else
+                    log "review process interrupted; retrying only review $review_interruptions/2"
+                    sleep $((review_interruptions * 2))
+                fi
+                continue
+            fi
+            if [ "$bugs" = interactive-required ]; then
+                notify "循环挂起: 服务商拒绝非交互审查 (403)，请配置支持的审查入口"
+                log "parked: review requires interactive client (403)"
+                mode=halt; phase=""
+                loop_pause "review requires interactive client" || return 1
+                continue
+            fi
             if [ "$bugs" = "timeout" ]; then
                 notify "循环挂起: 审查超时 (${CODEXC_REVIEW_TIMEOUT}s) — $task"
                 log "parked: review timed out (tail: $(review_tail "$review_out"))"
@@ -1043,15 +1400,19 @@ run_driver() {  # $1=pane
                 loop_pause "automatic runner park" || return 1
                 continue
             fi
+            if ! recheck_unchanged; then
+                mode=halt; loop_pause "worker recheck mismatch" || return 1
+                continue
+            fi
             if ! leaf_verify; then
                 log "parked: review changed candidate"
-                mode="halt"; loop_pause "automatic runner park" || return 1
+                mode="halt"; loop_pause "review changed candidate" || return 1
                 continue
             fi
             if [ "$bugs" -gt 0 ]; then
                 zero_streak=0
                 log "review round $review_rounds found $bugs bug(s)"
-                if feed_turn "[codexc-loop] 独立审查发现 $bugs 个 bug: $(review_tail "$review_out") —— 请修复后以 TASK_RESULT: DONE 结尾" repair; then
+                if feed_turn "[codexc-loop] 独立审查发现 $bugs 个 bug: $(review_tail "$review_out") —— 请核对本工单 evidence 中的完整日志，修复后单列一行 证据: 写出复验结果，末行以 TASK_RESULT: DONE 结尾" repair; then
                     last_progress_ts=$(date +%s)
                 else
                     log "review feedback deferred (pane busy?) — will retry when the rollout grows"
@@ -1077,15 +1438,11 @@ run_driver() {  # $1=pane
                     loop_pause "automatic runner park" || return 1
                     continue
                 fi
-                if [ "$task_kind" = idle ] && ! burn_prompt_complete; then
-                    log "parked: accepted fuel completion failed"
-                    mode="halt"; loop_pause "automatic runner park" || return 1
-                    continue
-                fi
                 notify "任务通过验收: $task"
                 banner_set "✅ 已验收: $task ｜ 燃烧继续"
             log "task accepted: $task (queue line: ${marked:-not-found})"
                 mode="idle"; phase=""; idle_count=0
+                recheck_size=""; recheck_record=""; recheck_end=""
                 rm -f .codingkeeper/burn-exhausted.json
                 CK_TURN_TS=0   # 验收完成, 时长归零 (下一个投喂重新起算)
             fi
@@ -1106,21 +1463,8 @@ cmd_init() {
         echo "  created .codingkeeper/.gitignore (transient driver files stay out of git)"
     fi
     if [ ! -f ".codingkeeper/queue.md" ]; then
-        cat > ".codingkeeper/queue.md" <<'EOF'
-# codexc 任务队列 — codexc-loop 从 ## ready 顶部开始投喂
-# codex 每完成一个任务, 把自评后的后续任务写进 ## review-needed;
-# 你确认后把它挪到 ## ready (改成 - [ ] 即可), 循环才会执行它。
-
-## ready
-- [ ] 通读本仓库, 理解项目结构与现有测试; 然后在 ## review-needed 分区列出 3 个最有价值的改进任务; 最后输出 TASK_RESULT: DONE
-
-## review-needed
-(空)
-
-## done
-(空)
-EOF
-        echo "  created .codingkeeper/queue.md (内置引导任务: 让 codex 通读仓库并自评列出后续任务)"
+        queue_init_write || return 1
+        echo "  created .codingkeeper/queue.md (引导任务会验证一条首次使用路径)"
     fi
     if [ ! -f ".codingkeeper/gate.sh" ]; then
         # 门禁生成走 ck-common 共享语义 (gate_init_write) — 两通道曾漂移:
@@ -1129,6 +1473,7 @@ EOF
             echo "  created .codingkeeper/gate.sh (探测到测试命令:)"
             while IFS= read -r c; do [ -n "$c" ] && echo "    $c"; done <<< "$GATE_INIT_CMDS"
         else
+            [ "$?" = 1 ] || return 1
             echo "  created .codingkeeper/gate.sh (未探测到测试命令 — 请手动填写)"
         fi
     fi
@@ -1143,7 +1488,7 @@ EOF
 EOF
         echo "  appended conventions to $agents_file"
     fi
-    echo "init done — codexc loop 启动会话即可 (队列与门禁已就绪)"
+    echo "init done — 启动前请核对 .codingkeeper/queue.md 和 .codingkeeper/gate.sh"
 }
 
 # ---- selftest ---------------------------------------------------------------
@@ -1784,7 +2129,7 @@ EOF
     case "$bf" in *空闲燃烧*) echo "  ok: 横幅内容正确" ;; *) echo "  FAIL: 横幅内容 ($bf)"; IT_FAILURES=$((IT_FAILURES+1)); ;; esac
     sleep 2
     printf 'actual boundary fixture change\n' >> "$root/proj/README.md"
-    it_append_complete "$rolloc" "修好了一个边界问题 TASK_RESULT: DONE"
+    it_append_complete "$rolloc" "证据: README.md 已追加边界用例 TASK_RESULT: DONE"
     it_wait "idle work accepted into journal" "$root/proj/.codingkeeper/journal" 'idle 持续改进' 60
     kill "$driver_pid" 2>/dev/null; wait "$driver_pid" 2>/dev/null
     tmux kill-session -t "$sess" 2>/dev/null

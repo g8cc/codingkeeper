@@ -62,6 +62,20 @@ class SessionAudit(unittest.TestCase):
         conn.commit()
         conn.close()
 
+    def test_limit_never_overrides_wrong_identity_or_accepts_an_error_result(self):
+        self.seed_db([SID])
+        self.session.write_text(SID + '\n')
+        error = {'code': 'session_turn_limit_exceeded'}
+        for rc in (0, 1):
+            with self.subTest(rc=rc):
+                result = self.turn([dict(type='turn.started', sessionId=NEXT), {'error': error}], rc=rc)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('CK_ERROR_CLASS: session_limit', result.stdout)
+                self.assertEqual(self.session.read_text(), SID + '\n')
+        result = self.turn([dict(type='result', sessionId=SID, error=error, response='TASK_RESULT: DONE')])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), 'CK_ERROR_CLASS: session_limit')
+
     def test_foreign_project_session_stops_before_cli_without_losing_context(self):
         other = self.root / 'other project'
         other.mkdir()

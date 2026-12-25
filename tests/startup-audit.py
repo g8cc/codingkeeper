@@ -46,6 +46,14 @@ class StartupTests(unittest.TestCase):
     def test_codex_alias_not_forwarded_as_argument(self):
         r=self.entry(['codex','--model','test'],CODEXC_AUTO_YES='0')
         self.assertEqual(r.returncode,0,r.stderr); self.assertEqual((self.p/'args').read_text().splitlines(),['--model','test'])
+    def test_codex_resume_does_not_replay_permission_override(self):
+        r=self.entry(['resume','--last'])
+        self.assertEqual(r.returncode,0,r.stderr)
+        args=(self.p/'args').read_text().splitlines()
+        self.assertEqual(args[-2:],['resume','--last'])
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
+        self.assertNotIn('--sandbox',args)
+        self.assertNotIn('--ask-for-approval',args)
     def test_explicit_short_sandbox_never_bypassed(self):
         r=self.bash('has_explicit_auto_mode -sread-only'); self.assertEqual(r.returncode,0)
     def test_retry_partial_config_stays_valid(self):
@@ -108,7 +116,7 @@ class StartupTests(unittest.TestCase):
         r=self.bash('tmux() { case "$1" in display-message) echo "%1";; send-keys) echo SENT;; esac; }; run_scheduler 1 "%1" "touch unsafe"')
         self.assertNotEqual(r.returncode,0); self.assertNotIn('SENT',r.stdout)
     def test_stale_watcher_pid_never_kills_arbitrary_process(self):
-        r=self.bash('mkdir -p .codingkeeper; echo 12345 > .codingkeeper/watcher.pid; kill() { echo "KILL $*" >> killed; }; watch_and_run() { :; }; spawn_watcher "$$" "%1"')
+        self.bash('mkdir -p .codingkeeper; echo 12345 > .codingkeeper/watcher.pid; kill() { echo "KILL $*" >> killed; }; watch_and_run() { :; }; spawn_watcher "$$" "%1"')
         self.assertFalse((self.p/'killed').exists())
 
     def test_real_tmux_starts_worker_in_requested_project(self):
@@ -124,7 +132,7 @@ class StartupTests(unittest.TestCase):
         env.pop('TMPDIR',None)
         marker=self.p/'started'
         inherited=self.p/'client-env'
-        self.mock('codex','pwd -P > '+shlex.quote(str(marker))+'\nprintf "WORKER_STARTED\\n"\nprintf "%s\\n" "$CODEXC_NOTIFY" "$CODEXC_REVIEW_CMD" "$PI_DIR" "$CODEXC_NIGHT_IDLE" "$CODEXC_NIGHT_WINDOW" "$CODEXC_NIGHT_TZ" "$CODEXC_REVIEW_PARSE_RETRIES" "$CODEXC_FUEL_RECHECK" "$CODEXC_SOURCE_RECHECK" > '+shlex.quote(str(inherited))+'\nexec sleep 60\n')
+        self.mock('codex','pwd -P > '+shlex.quote(str(marker))+'\nprintf "WORKER_STARTED\\n"\nprintf "%s\\n" "$CODEXC_NOTIFY" "$CODEXC_REVIEW_CMD" "$PI_DIR" "$CODEXC_NIGHT_IDLE" "$CODEXC_NIGHT_WINDOW" "$CODEXC_NIGHT_TZ" "$CODEXC_REVIEW_PARSE_RETRIES" "$CODEXC_FUEL_RECHECK" "$CODEXC_SOURCE_RECHECK" "${CODEXC_PROMPT_IDS-unset}" "${CODEXC_FUEL_PACKS-unset}" > '+shlex.quote(str(inherited))+'\nexec sleep 60\n')
         project=self.p/"project '空 格;$(touch OWNED)"; project.mkdir()
         def tmux(*args):
             return subprocess.run([str(self.p/'bin/tmux'),*args],env=env,text=True,capture_output=True,timeout=10)
@@ -133,9 +141,10 @@ class StartupTests(unittest.TestCase):
                              'private watcher processes survived tmux shutdown')
         self.addCleanup(wait_watchers)
         self.addCleanup(lambda: tmux('kill-server'))
+        env.update(CODEXC_PROMPT_IDS='correctness', CODEXC_FUEL_PACKS='automation')
         r=tmux('-f','/dev/null','new-session','-d','-s','unrelated','sleep 60')
         self.assertEqual(r.returncode,0,r.stderr)
-        env.update(CODEXC_NOTIFY='0', CODEXC_REVIEW_CMD='review --specific', PI_DIR=str(self.p/'client-pi'), CODEXC_NIGHT_IDLE='723', CODEXC_NIGHT_WINDOW='01:00-07:00', CODEXC_NIGHT_TZ='Asia/Tokyo', CODEXC_REVIEW_PARSE_RETRIES='3', CODEXC_FUEL_RECHECK='19', CODEXC_SOURCE_RECHECK='17')
+        env.update(CODEXC_NOTIFY='0', CODEXC_REVIEW_CMD='review --specific', PI_DIR=str(self.p/'client-pi'), CODEXC_NIGHT_IDLE='723', CODEXC_NIGHT_WINDOW='01:00-07:00', CODEXC_NIGHT_TZ='Asia/Tokyo', CODEXC_REVIEW_PARSE_RETRIES='3', CODEXC_FUEL_RECHECK='19', CODEXC_SOURCE_RECHECK='17', CODEXC_PROMPT_IDS='product-flow,onboarding', CODEXC_FUEL_PACKS='')
         master, slave=pty.openpty()
         child=subprocess.Popen([str(ROOT/'codexc'),'-n','startup-audit'],cwd=project,env=env,
                                stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
@@ -147,7 +156,7 @@ class StartupTests(unittest.TestCase):
             self.assertTrue(marker.exists(),tmux('capture-pane','-p','-t','=startup-audit:').stdout)
             self.assertEqual(marker.read_text().strip(),str(project))
             self.assertFalse((project/'OWNED').exists())
-            self.assertEqual(inherited.read_text().splitlines(),['0','review --specific',str(self.p/'client-pi'),'723','01:00-07:00','Asia/Tokyo','3','19','17'])
+            self.assertEqual(inherited.read_text().splitlines(),['0','review --specific',str(self.p/'client-pi'),'723','01:00-07:00','Asia/Tokyo','3','19','17','product-flow,onboarding',''])
             r=tmux('show-option','-p','-v','-t','=startup-audit:','@codexc_tool'); self.assertEqual(r.stdout.strip(),'codex', r.stderr + tmux('list-panes','-a','-F','#{pane_id} #{pane_current_command} #{@codexc_tool}').stdout + tmux('capture-pane','-p','-t','=startup-audit:').stdout)
             self.assertEqual(tmux('show-option','-p','-v','-t','=unrelated:','@codexc_tool').stdout.strip(),'')
         finally:

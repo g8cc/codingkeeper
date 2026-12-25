@@ -62,6 +62,14 @@ class ZcodeQuotaAudit(unittest.TestCase):
     def test_gateway_success_notice_is_quota_and_preserves_previous_session(self):
         self.assert_error(self.run_worker(self.response(NOTICE, "sess_new")), "quota")
 
+    def test_gateway_notice_is_advisory_but_a_result_must_match_the_original_session(self):
+        for text, kind in ((NOTICE, 'quota'), ('TASK_RESULT: DONE', 'unknown')):
+            with self.subTest(kind=kind):
+                result = self.run_worker(self.response(text, 'sess_gateway'))
+                self.assert_error(result, kind)
+                self.assertNotIn('CK_ERROR_CLASS: session_limit', result.stdout)
+                self.assertFalse(Path(str(self.session) + '.retry').exists())
+
     def test_gateway_notice_amount_and_time_variations(self):
         for amount in ("1", "999", "1,234,567"):
             with self.subTest(amount=amount):

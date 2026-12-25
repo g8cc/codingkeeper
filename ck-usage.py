@@ -7,7 +7,7 @@ accounting is recorded as *unknown*, never as zero. Prompts, command lines and
 credentials are not persisted.
 """
 import argparse
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from contextlib import closing, contextmanager
 import fcntl
 import hashlib
@@ -16,12 +16,15 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import sqlite3
 import subprocess
 import tempfile
 import time
 import uuid
+
+_process_identity = runpy.run_path(str(Path(__file__).resolve().with_name('ck-review-process.py')))['identity']
 
 SCHEMA = 1
 MAX_FILE = 32 * 1024 * 1024
@@ -97,23 +100,9 @@ def read_regular(path, limit=MAX_FILE):
 
 
 def birth(pid):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-        return ''
-    proc = Path('/proc') / str(pid) / 'stat'
     try:
-        if proc.exists():
-            parts = proc.read_text().rsplit(')', 1)[1].split()
-            if parts[0] == 'Z':
-                return ''
-            return parts[19]
-        result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'stat='],
-                                env=dict(os.environ, LC_ALL='C'), capture_output=True,
-                                text=True, timeout=3)
-        parts = result.stdout.split()
-        if result.returncode or len(parts) < 6 or parts[-1].startswith('Z'):
-            return ''
-        return ' '.join(parts[:-1])
-    except (OSError, subprocess.SubprocessError):
+        return _process_identity(pid)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ''
 
 
@@ -350,11 +339,11 @@ def cost_micros(value):
         raise ValueError('invalid provider cost')
     try:
         amount = Decimal(str(value))
-    except (InvalidOperation, ValueError):
+        if not amount.is_finite() or amount < 0:
+            raise ValueError('invalid provider cost')
+        return int((amount * Decimal(1_000_000)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    except (DecimalException, ValueError):
         raise ValueError('invalid provider cost') from None
-    if not amount.is_finite() or amount < 0:
-        raise ValueError('invalid provider cost')
-    return int((amount * Decimal(1_000_000)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
 
 def provider_usage_event(record):
@@ -497,6 +486,8 @@ def parse_usage(path):
             record = json.loads(line)
         except (ValueError, UnicodeError):
             continue
+        except RecursionError as error:
+            raise ValueError('provider usage exceeds JSON nesting limit') from error
         if not isinstance(record, dict):
             continue
         event = provider_usage_event(record)
@@ -517,6 +508,8 @@ def parse_usage(path):
                         or pi_message.get('sessionID') or oc_part.get('sessionID'),
                         pi_message.get('id') if source == 'pi' else oc_part.get('id'))
             if identity[2] is not None:
+                if any(isinstance(value, (dict, list)) for value in identity[1:]):
+                    raise ValueError('invalid provider event identity')
                 if identity in seen_events:
                     previous = seen_events[identity]
                     if previous != (usage, requests):
@@ -810,13 +803,16 @@ def native_records(native, source):
     if type(cursor) is not int or cursor < 0:
         raise ValueError('invalid native usage cursor')
     target = native.get('database') if tool == 'opencode' else source
-    if pending:
-        path, directory = Path(source), Path(native['sessions_root'])
-        if (not path.is_absolute() or path.suffix != '.jsonl' or
-                not path.resolve().is_relative_to(directory) or
-                (tool == 'pi' and path.parent.resolve() != directory)):
-            return []
     try:
+        if pending:
+            path, directory = Path(source), Path(native['sessions_root'])
+            # Unlike Path.resolve on older Python, strict realpath reports
+            # symlink loops as OSError and absent transcripts as FileNotFoundError.
+            if not path.is_absolute() or path.suffix != '.jsonl':
+                return []
+            resolved = Path(os.path.realpath(path, strict=True))
+            if not resolved.is_relative_to(directory) or (tool == 'pi' and resolved.parent != directory):
+                return []
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return []
@@ -948,8 +944,9 @@ def finish_native(token_path, source, status, exit_code, owner_pid=None):
     try:
         events = normalized_native_usage(native, native_records(native, source)) if isinstance(native, dict) else []
         data = ''.join(json.dumps(event) + '\n' for event in events)
-    except (ValueError, TypeError, sqlite3.Error):
-        # Corrupt native accounting cannot masquerade as a zero-cost response.
+    except (OSError, ValueError, TypeError, RecursionError, sqlite3.Error):
+        # Corrupt or inaccessible native accounting cannot strand a reservation
+        # or masquerade as a zero-cost response.
         data = 'CK_USAGE_INPUT_TOKENS: invalid\n'
     with tempfile.TemporaryDirectory(prefix='.usage-native-', dir=project / '.codingkeeper') as directory:
         output = Path(directory) / 'accounting.jsonl'

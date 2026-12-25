@@ -510,7 +510,21 @@ def error_is_missing_provider(text):
                           r'\b(?:provider|model)\s+not\s+found\s*:', str(text), re.I))
 
 
+def error_is_session_limit(error):
+    """Only inspect failed native events, never successful assistant/user text."""
+    text = json.dumps(error, ensure_ascii=False) if isinstance(error, (dict, list)) else str(error)
+    # Codex embeds the provider JSON inside error.message. Some adapters
+    # retain only the bilingual message. Neither the count nor HTTP 400 is a signal.
+    text = text.replace('\\"', '"')
+    return bool(re.search(r'(?<![\w])(?:["\x27]?(?:error_?code|code)["\x27]?\s*[:=]\s*["\x27]?|^)'
+                          r'session_turn_limit_exceeded(?![\w-])|'
+                          r'\bthis conversation has reached [0-9]+ model turns\b|'
+                          r'当前会话模型已回复\s*[0-9]+\s*轮[，,\s]*达到上限', text, re.I))
+
+
 def error_is_provider(text):
+    if error_is_session_limit(text):
+        return False
     return bool(re.search(r'\b(?:401|402|403|429|500|502|503|504)\b|quota|usage.limit|rate.limit|'
                           r'too.many.requests|exceeded.retry.limit|insufficient.(?:credit|balance|fund)|'
                           r'(?:invalid|expired).{0,20}(?:api.?key|token)|api.?key.{0,20}(?:invalid|expired)|'

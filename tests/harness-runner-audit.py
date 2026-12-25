@@ -51,6 +51,23 @@ class RunnerTests(unittest.TestCase):
                               cwd=self.root, env=env, text=True, capture_output=True,
                               timeout=30)
 
+    def test_syntax_checks_usage_packaging_and_new_python_modules(self):
+        # Fill the disposable checkout with valid, empty shell/Python inputs.
+        (self.root / 'packaging').mkdir()
+        for source in (*ROOT.glob('*'), *ROOT.glob('packaging/*'), *ROOT.glob('tests/*.sh')):
+            if source.is_file() and source.suffix in ('', '.py', '.sh'):
+                (self.root / source.relative_to(ROOT)).touch()
+        clean = self.run_harness('syntax')
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        for name in ('ck-usage.py', 'packaging/release.py', 'ck-new-module.py'):
+            with self.subTest(name=name):
+                target = self.root / name
+                target.write_text('if :\n')
+                result = self.run_harness('syntax')
+                target.write_text('')
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(target.name, (self.artifacts / 'syntax.log').read_text())
+
     def test_new_audit_is_discovered_and_its_failure_blocks_the_gate(self):
         probe = self.root / 'tests/zz-injected-audit.py'
         probe.write_text('print("INJECTED_FAILURE")\nraise SystemExit(23)\n')

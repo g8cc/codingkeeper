@@ -300,9 +300,10 @@ class WatchdogDeployAudit(unittest.TestCase):
         project = self.world / 'python project'
         project.mkdir()
         env = dict(os.environ, HOME=str(self.home))
+        # All three initializers now discover the project test suite at init time.
+        (project / 'pytest.ini').touch()
         subprocess.run([str(ROOT / 'ck-init-furnace'), str(project)], env=env,
                        capture_output=True, text=True, check=True, timeout=15)
-        (project / 'pytest.ini').touch()
         (project / 'pytest.py').write_text(
             'import os, sys\n'
             'print(os.environ["CK_TEST_PYTEST_DIAGNOSTIC"], file=sys.stderr)\n'
@@ -333,8 +334,8 @@ class WatchdogDeployAudit(unittest.TestCase):
             ck = proj / '.codingkeeper'
             for f in ('queue.md', 'gate.sh', 'review-leaf.sh'):
                 self.assertTrue((ck / f).exists(), f'missing {f}')
-            self.assertIn('- [ ] 通读本仓库', (ck / 'queue.md').read_text())
-            self.assertIn('渐进式', (ck / 'gate.sh').read_text())
+            self.assertIn('- [ ] CK-FIRST-01', (ck / 'queue.md').read_text())
+            self.assertIn('CK_GATE_PLACEHOLDER=1', (ck / 'gate.sh').read_text())
             self.assertIn('codexc-review-leaf', (ck / 'review-leaf.sh').read_text())
             reg = home / '.codingkeeper' / 'projects'
             self.assertEqual(reg.read_text().strip().splitlines(), [str(proj)])
@@ -344,7 +345,7 @@ class WatchdogDeployAudit(unittest.TestCase):
             self.assertEqual(reg.read_text().strip().splitlines(), [str(proj)],
                              '重复登记 = 炉队重复巡逻')
             # 幂等语义: 已存在的 gate 不被指定命令覆盖
-            self.assertIn('渐进式', (ck / 'gate.sh').read_text())
+            self.assertIn('CK_GATE_PLACEHOLDER=1', (ck / 'gate.sh').read_text())
             proj_b = Path(tmp) / 'projB'
             proj_b.mkdir()
             run3 = subprocess.run(['bash', str(ROOT / 'ck-init-furnace'), str(proj_b), 'true'],

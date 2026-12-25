@@ -97,9 +97,13 @@ if a[0] in ('show-option','show-options'):
  if (w/'wrong-owner').exists(): values['@codexc_owner']='999999999'
  print(values.get(key,''))
 elif a[0]=='display-message':
- print(os.environ['AUDIT_PROJECT'] if 'pane_current_path' in a[-1] else '%17')
+ if 'cursor_flag' in a[-1]:
+  owner=os.environ['AUDIT_OWNER']
+  print('\t'.join(['%17',owner,'wrong' if (w/'wrong-owner').exists() else owner,'codex',os.environ['AUDIT_PROJECT'],'0','2','0','1']))
+ else:print(os.environ['AUDIT_PROJECT'] if 'pane_current_path' in a[-1] else '%17')
 elif a[0]=='capture-pane':
- print('esc to interrupt' if (w/'busy').exists() else 'Ask Codex to do anything\nctrl+p commands')
+ if (w/'fixture-screen').exists():print((w/'fixture-screen').read_text())
+ else:print('esc to interrupt' if (w/'busy').exists() else 'Ask Codex to do anything\nctrl+p commands')
 elif a[0]=='send-keys':
  with (w/'keys').open('a') as f: f.write(repr(a)+'\n')
 ''')
@@ -128,6 +132,15 @@ def record(row):
 if '--help' in sys.argv:
  record({'kind':'probe','argv':sys.argv[1:]})
  print('--no-daemon --standalone --resume --session --session-id --continue --param --data' + (' --remote' if os.environ.get('AUDIT_NATIVE_TRANSPORT') else ''));sys.exit(0)
+# Keep a real correlated WebSocket exchange alive. A byte probe followed
+# by EOF is a disconnected pane and must never authorize a provider swap.
+def receive_until(connection, marker):
+ data=b''
+ while marker not in data:
+  part=connection.recv(4096)
+  if not part or len(data)>8192:raise ValueError('incomplete native handshake')
+  data+=part
+ return data
 if sys.argv[1:2] == ['app-server']:
  path=sys.argv[sys.argv.index('--listen')+1].removeprefix('unix://')
  settings=(Path(os.environ['CODEX_HOME'])/'config.toml').read_text()
@@ -144,7 +157,20 @@ if sys.argv[1:2] == ['app-server']:
   while not stopped:
    try:connection,_=server.accept()
    except socket.timeout:continue
-   with connection:connection.sendall(version.encode())
+   with connection:
+    connection.settimeout(3)
+    receive_until(connection,b'\r\n\r\n')
+    path_id=os.environ['AUDIT_SESSION_SOURCE']
+    thread=dict(id=json.loads(Path(path_id).read_text().splitlines()[0])['payload']['id'],
+                source='cli',cwd=os.getcwd(),path=path_id)
+    reply=json.dumps(dict(id=1,result=dict(thread=thread))).encode()
+    connection.sendall(b'HTTP/1.1 101 Switching Protocols\r\nX-Test: '+version.encode()+
+                       b'\r\n\r\n\x81\x7e'+len(reply).to_bytes(2,'big')+reply)
+    connection.settimeout(.05)
+    while not stopped and not (w/'disconnect').exists():
+     try:
+      if not connection.recv(4096):break
+     except socket.timeout:pass
  finally:
   server.close();Path(path).unlink(missing_ok=True)
   record({'kind':'native-stop','pid':os.getpid()})
@@ -152,8 +178,13 @@ if sys.argv[1:2] == ['app-server']:
 backend=None
 if '--remote' in sys.argv:
  path=sys.argv[sys.argv.index('--remote')+1].removeprefix('unix://')
- with socket.socket(socket.AF_UNIX) as connection:
-  connection.settimeout(3);connection.connect(path);backend=connection.recv(4096).decode()
+ connection=socket.socket(socket.AF_UNIX)
+ connection.settimeout(3);connection.connect(path)
+ request=json.dumps(dict(id=1,method='thread/start',params={})).encode()
+ mask=b'abcd'
+ connection.sendall(b'GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n'+bytes([0x81,128+len(request)])+
+                    mask+bytes(x^mask[i%4] for i,x in enumerate(request)))
+ backend=receive_until(connection,b'\r\n\r\n').split(b'X-Test: ')[1].split(b'\r\n')[0].decode()
 if len(sys.argv)>1 and sys.argv[1]=='api':
  if '/openapi.json' in sys.argv:
   print(json.dumps({'paths':{'/api/session/{sessionID}/model':{'post':{'operationId':'session.switchModel'}}}}))
@@ -186,6 +217,20 @@ signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
 record({'kind':'start','pid':os.getpid(),'child':child.pid,'argv':sys.argv[1:],'backend':backend})
 print('Ask Codex to do anything\nctrl+p commands',flush=True)
 while True:
+ if (w/'expect-reconnect').exists():
+  import tty,select
+  tty.setraw(0)
+  (w/'listening').touch()
+  if select.select([0],[],[],.04)[0]:
+   keys=os.read(0,1024)
+   with (w/'native-keys').open('ab') as f:f.write(keys)
+   if keys==b'\x12':
+    connection.close()
+    connection=socket.socket(socket.AF_UNIX);connection.settimeout(3);connection.connect(path)
+    req=json.dumps(dict(id=1,method='thread/resume',params={'threadId':json.loads(Path(session_source).read_text().splitlines()[0])['payload']['id']})).encode()
+    connection.sendall(b'GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n'+bytes([0x81,128+len(req)])+mask+bytes(x^mask[i%4] for i,x in enumerate(req)))
+    receive_until(connection,b'\r\n\r\n')
+    (w/'fixture-screen').write_text('» Ask Codex to do anything\n\n  model · /work\n  ? for shortcuts')
  if (w/'exit-cli').exists():
   child.terminate();child.wait(timeout=2);sys.exit(23)
  time.sleep(.025)
@@ -260,7 +305,7 @@ while True:
     def source(self, tool='codex', project=None, child=False):
         project = project or self.project
         if tool == 'codex':
-            path = self.home / '.codex/sessions/2026/11/16/rollout-main.jsonl'
+            path = self.home / '.codex/sessions/2026/11/16' / f'rollout-{SESSION}.jsonl'
             row = {'type': 'session_meta', 'payload': {'id': SESSION, 'cwd': str(project),
                    'source': {'subagent': {}} if child else 'cli'}}
         elif tool == 'claude':
@@ -307,6 +352,10 @@ while True:
         self.wait_for(lambda: len(self.starts()) == 1, 'initial CLI did not start')
         child_ready = self.world / ('child-ready-' + str(self.starts()[0]['child']))
         self.wait_for(child_ready.exists, 'CLI descendant did not install its signal handlers')
+        if self.environment.get('AUDIT_NATIVE_TRANSPORT'):
+            binding = self.project / '.codingkeeper/session-17.json'
+            self.wait_for(lambda: json.loads(binding.read_text()).get('source') == self.session_source,
+                          'fixture never confirmed its native conversation')
 
     def event(self, text='usage limit exhausted', source=None, token='event-1', state='error', **env):
         args = [sys.executable, str(SUPERVISOR), 'record', self.tool, '%17', self.owner,
@@ -412,6 +461,83 @@ while True:
 
     def test_codex_exact_resume_and_owned_tree_replacement(self):
         self.exercise_recovery('codex')
+
+    def test_dead_relay_is_replaced_in_place_even_when_paused_and_provider_recovery_off(self):
+        self.environment.update(AUDIT_NATIVE_TRANSPORT='1', CODEXC_PROVIDER_RECOVERY='0',
+                                CODEXC_PROVIDER_POLL='60')
+        halt = self.project / '.codingkeeper/loop.halt'
+        halt.write_text('operator pause')
+        self.start(args=('--no-daemon',))
+        state = self.project / '.codingkeeper/session-17.json'
+        control = state.with_name('provider-supervisor-17.json')
+        old = json.loads(state.read_text())
+        os.kill(old['observer'], signal.SIGKILL)
+        self.wait_for(lambda: json.loads(state.read_text()).get('observer') not in (None, old['observer']),
+                      'observer was not reaped and replaced', timeout=5)
+        self.wait_for(lambda: json.loads(control.read_text()).get('phase') == 'waiting_transport',
+                      'missing native thread confirmation must not report active')
+        self.assertNotEqual(old['attempt'], json.loads(state.read_text())['attempt'])
+        self.assertEqual(halt.read_text(), 'operator pause')
+        self.assertEqual(len([r for r in self.records() if r.get('kind') == 'native-start']), 1)
+        self.assertFalse((self.world / 'keys').exists())
+        self.unchanged()
+
+    def test_heal_dead_observer_reconnects_same_cli_after_user_guards(self):
+        self.environment.update(AUDIT_NATIVE_TRANSPORT='1', CODEXC_PROVIDER_RECOVERY='0')
+        (self.world / 'expect-reconnect').touch()
+        self.start(args=('--no-daemon',))
+        self.wait_for((self.world / 'listening').exists, 'fake PTY not ready')
+        screen = self.world / 'fixture-screen'
+        empty = '» Ask Codex to do anything\n\n  model · /work\n  ⌃r reconnect · ⌃c quit'
+        screen.write_text(empty.replace('Ask Codex to do anything', 'draft'))
+        state = self.project / '.codingkeeper/session-17.json'
+        first = json.loads(state.read_text())
+        os.kill(first['observer'], signal.SIGKILL)
+        self.wait_for(lambda: json.loads(state.read_text()).get('observer') not in (None, first['observer']), 'no replacement')
+        keys = self.world / 'native-keys'
+        time.sleep(3.2)
+        self.assertFalse(keys.exists())
+        halt = state.with_name('loop.halt')
+        self.assertFalse(halt.exists())
+        halt.write_text('operator pause')
+        screen.write_text(empty)
+        time.sleep(.6)
+        self.assertFalse(keys.exists())
+        self.assertEqual(halt.read_text(), 'operator pause')
+        (self.world / 'wrong-owner').touch()
+        halt.unlink()
+        time.sleep(.6)
+        self.assertFalse(keys.exists())
+        (self.world / 'wrong-owner').unlink()
+        self.wait_for(lambda: json.loads(state.read_text()).get('recovered'), 'did not reconnect', timeout=12)
+        recovered = json.loads(state.read_text())
+        self.assertEqual(keys.read_bytes(), b'\x12')
+        self.assertEqual(recovered['source'], first['source'])
+        self.assertEqual(recovered['thread_id'], first['thread_id'])
+        self.assertFalse(recovered.get('disconnect'))
+        self.assertFalse(halt.exists())
+        self.unchanged()
+
+    def test_disconnected_native_pane_never_restarts_for_provider_update(self):
+        self.environment['AUDIT_NATIVE_TRANSPORT'] = '1'
+        self.start(args=('--no-daemon',))
+        (self.world / 'disconnect').touch()
+        control = self.project / '.codingkeeper/provider-supervisor-17.json'
+        self.wait_for(lambda: json.loads(control.read_text()).get('phase') == 'waiting_transport',
+                      'socket EOF did not block automation')
+        state = self.project / '.codingkeeper'
+        halt = state / 'loop.halt'
+        self.assertFalse(halt.exists(), 'a recoverable disconnect must keep the worker reservation')
+        binding = state / 'session-17.json'
+        self.wait_for(lambda: json.loads(binding.read_text()).get('recovered') or
+                      json.loads(binding.read_text()).get('disconnect'),
+                      'transport loss was neither retained nor recovered', timeout=8)
+        self.event()
+        self.configure(endpoint='new')
+        self.unchanged()
+        self.assertEqual(json.loads(control.read_text())['phase'], 'waiting_transport' if
+                         json.loads(binding.read_text()).get('disconnect') else 'active')
+        self.assertFalse((self.world / 'keys').exists())
 
     def test_native_provider_recovery_refreshes_backend_only_after_user_guards(self):
         self.environment['AUDIT_NATIVE_TRANSPORT'] = '1'
@@ -1067,7 +1193,10 @@ while True:
         os.close(slave)
         pane = ''
         try:
-            self.wait_for(lambda: len(self.starts()) == 1, 'codexc did not start its private fake ' + tool)
+            # Cold tmux + launcher + supervisor startup precedes any worker
+            # turn. Give only this fixture bootstrap its own wall-clock budget.
+            self.wait_for(lambda: len(self.starts()) == 1, 'codexc did not start its private fake ' + tool,
+                          timeout=20)
             pane = tmux('display-message', '-p', '-t', '=provider-audit:', '#{pane_id}').stdout.strip()
             owner = tmux('show-option', '-p', '-v', '-t', pane, '@codexc_owner').stdout.strip()
             self.assertTrue(pane.startswith('%'), pane)

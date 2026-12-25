@@ -240,10 +240,10 @@ resolve_session_name() {
 
 send_text() {  # $1=pane $2=text — two-stage send; a single burst makes the TUI drop Enter
     local target_project="${cwd:-$PWD}"
-    (cd "$target_project" && ck_run_check) || return 125
+    (cd "$target_project" && ck_run_check && ck_codex_input_ready "$1") || return 125
     tmux send-keys -t "$1" -l -- "$2" || return 1
     sleep 0.4
-    (cd "$target_project" && ck_run_check) || return 125
+    (cd "$target_project" && ck_run_check && ck_codex_input_ready "$1") || return 125
     tmux send-keys -t "$1" Enter
 }
 
